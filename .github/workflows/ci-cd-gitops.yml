@@ -18,7 +18,8 @@ name: "DSB Build, push and deploy (GitOps)"
 # called workflow and checks its access and permissions when a run starts, before any job's 'if', so
 # every caller of this workflow, with or without 'pr-environments', must be a private repo of the
 # enterprise and grant 'id-token: write', 'contents: read' and 'pull-requests: write', and pass
-# 'secrets: inherit'. The job bump-new-gitops-repo uses that repo's action 'bump' with the same access.
+# 'secrets: inherit'. The job bump-new-gitops-repo uses that repo's action 'bump' with the same access: at main
+# for test, at release for every other env.
 #
 # A requirement for this workflow to run is that the following 'permissions' are granted by the calling workflow:
 #   permissions:
@@ -944,8 +945,26 @@ jobs:
           token: ${{ steps.auth.outputs.github-token }}
           persist-credentials: true # the bump pushes its branch as the app
 
+      # The reconciler's two channels (its design 4.7, R100): test bumps with the action at main, so a change to the
+      # bump is exercised there first; every other env with the action at release, which only the release gate moves.
+      # The two steps are the same but for the ref.
       - name: "🆕 Bump: ${{ matrix.bump.app }} in ${{ matrix.bump.env }} to ${{ matrix.bump.tag }}"
+        if: matrix.bump.env == 'test'
         uses: dsb-infra/entra-id-terraform-ikt-app-platform-app-registrations/bump@main
+        with:
+          app: ${{ matrix.bump.app }}
+          env: ${{ matrix.bump.env }}
+          tag: ${{ matrix.bump.tag }}
+          gitops: gitops-main
+          token: ${{ steps.auth.outputs.github-token }}
+          # The org's CI/CD App, whose bot user authors the commit and opens the pull request.
+          app-slug: dsb-norge-cicd-access
+          repository: dsb-norge/azure-kubernetes-ikt-app-platform-apps-config
+          source: build
+
+      - name: "🆕 Bump: ${{ matrix.bump.app }} in ${{ matrix.bump.env }} to ${{ matrix.bump.tag }}"
+        if: matrix.bump.env != 'test'
+        uses: dsb-infra/entra-id-terraform-ikt-app-platform-app-registrations/bump@release
         with:
           app: ${{ matrix.bump.app }}
           env: ${{ matrix.bump.env }}
