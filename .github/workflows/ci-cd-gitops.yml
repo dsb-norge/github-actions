@@ -5,10 +5,11 @@ name: "DSB Build, push and deploy (GitOps)"
 # ci-cd-default.yml does for every env that still lives in the old repo, and the new repo's way for every env
 # that has moved, decided per app and env on each run by whether the new repo has apps/<app>/<env>/ on its
 # default branch (create-matrix, 'route'). So an app repo switches to this workflow whenever it likes before its
-# env moves, with nothing changing for it; the move of an env is the conversion pull request into the new repo,
-# and no app repo changes that day. ci-cd-default.yml is left as it is, and its callers never depend on the
-# workflow called below. Once dev and then prod have moved, the old paths are taken out of this file, and it
-# ends as the new repo's workflow alone. See ci-cd/README.md, "ci-cd-gitops.yml".
+# env moves, with explicit environment lists unchanged; unlike ci-cd-default.yml, an omitted list defaults to
+# dev and test. The move of an env is the conversion pull request into the new repo, and no app repo changes that
+# day. ci-cd-default.yml is left as it is, and its callers never depend on the workflow called below. Once dev
+# and then prod have moved, the old paths are taken out of this file, and it ends as the new repo's workflow
+# alone. See ci-cd/README.md, "ci-cd-gitops.yml".
 #
 # The job pr-environment-test calls the reusable workflow
 # dsb-infra/entra-id-terraform-ikt-app-platform-app-registrations/.github/workflows/pr-environment.yml@release,
@@ -61,6 +62,9 @@ on:
           Required fields are:
             - application-name        - string
           For optional fields see possible inputs to the create-build-envs action.
+          static-deploy-environments defaults to 'dev, test' in this workflow. An app's
+          non-empty list is used as written; 'static-deploy-skip: true' leaves it out of every
+          static environment.
         required: true
       runs-on:
         type: string
@@ -127,6 +131,9 @@ on:
           An app is in it when it has changes and its PR image was built: without 'pr-deploy-skip', or
           with 'pr-image-build: true'. '{}' when no app qualifies; empty when the job did not run.
         value: ${{ jobs.pr-images.outputs.json }}
+
+env:
+  STATIC_DEPLOY_ENVIRONMENTS_DEFAULT: "dev, test"
 
 jobs:
   # No separate up-front Docker disk check job: the GitHub-hosted runners are fresh per job, so
@@ -216,6 +223,18 @@ jobs:
               echo "::error::'${APP//[[:cntrl:]]/ }' can't be a directory of ${GITOPS_REPOSITORY}; rename the app or stay on ci-cd-default.yml"
               exit 1
             fi
+            TEST_IS_DEFAULTED="$(jq -r --arg app "${APP}" '
+              [.include[]["app-vars"]
+                | select(."application-name" == $app)
+                | ((."static-deploy-skip" // "" | tostring | ascii_downcase) != "true") as $notSkipped
+                | (."static-deploy-environments" as $envs
+                  | if $envs == null then true
+                    elif ($envs | type) == "string" then ($envs | test("^[[:space:],]*$"))
+                    else false
+                    end) as $usesDefault
+                | $notSkipped and $usesDefault
+              ][0] // false
+            ' <<< "${APP_VARS_MATRIX}")"
             for ENV in dev test prod; do
               if TYPE="$(gh api "repos/${GITOPS_REPOSITORY}/contents/apps/${APP}/${ENV}" --jq 'type' 2> "${RUNNER_TEMP}/gh-api-error.txt")"; then
                 # The contents of a directory are an array, of a file an object.
@@ -227,9 +246,15 @@ jobs:
                 echo "::error::Could not read apps/${APP}/${ENV}/ in ${GITOPS_REPOSITORY}"
                 exit 1
               fi
+              if [[ "${ENV}" == "test" && "${TEST_IS_DEFAULTED}" == "true" && "${WHERE}" == "old" ]]; then
+                WHERE=skip
+                if [[ "${EVENT_NAME}" == "push" || "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+                  echo "::warning::${APP}: default static environment 'test' has no apps/${APP}/test/ in ${GITOPS_REPOSITORY}; skipping it. Test will deploy after that directory exists, or set 'static-deploy-environments: dev' to silence this warning."
+                fi
+              fi
               ROUTE="$(jq -c --arg app "${APP}" --arg env "${ENV}" --arg where "${WHERE}" '.[$app][$env] = $where' <<< "${ROUTE}")"
             done
-            echo "${APP}: $(jq -r --arg app "${APP}" '.[$app] | to_entries | map("\(.key) in the \(.value) repo") | join(", ")' <<< "${ROUTE}")"
+            echo "${APP}: $(jq -r --arg app "${APP}" '.[$app] | to_entries | map(if .value == "skip" then "\(.key) skipped" else "\(.key) in the \(.value) repo" end) | join(", ")' <<< "${ROUTE}")"
           done
           echo "route=${ROUTE}" >> "${GITHUB_OUTPUT}"
 
@@ -322,6 +347,7 @@ jobs:
           acr-tenant-id: ${{ vars.ORG_DSBNO_AZURE_TENANT_ID }}
           acr-subscription-id: ${{ vars.ORG_ACR_SUBSCRIPTION_ID }}
           acr-push-service-principal-id: ${{ vars.ORG_ACR_PUSH_SERVICE_PRINCIPAL_ID }}
+          static-deploy-environments: ${{ env.STATIC_DEPLOY_ENVIRONMENTS_DEFAULT }}
           github-repo-token: ${{ secrets.GITHUB_TOKEN }}
           app-config-repo-token: ${{ steps.auth.outputs.github-token }}
           pr-deploy-aks-creds-tenant-id: ${{ vars.ORG_DSBNO_AZURE_TENANT_ID }}
@@ -716,6 +742,7 @@ jobs:
           acr-tenant-id: ${{ vars.ORG_DSBNO_AZURE_TENANT_ID }}
           acr-subscription-id: ${{ vars.ORG_ACR_SUBSCRIPTION_ID }}
           acr-push-service-principal-id: ${{ vars.ORG_ACR_PUSH_SERVICE_PRINCIPAL_ID }}
+          static-deploy-environments: ${{ env.STATIC_DEPLOY_ENVIRONMENTS_DEFAULT }}
           github-repo-token: ${{ secrets.GITHUB_TOKEN }}
           app-config-repo-token: ${{ steps.auth.outputs.github-token }}
           pr-deploy-aks-creds-tenant-id: ${{ vars.ORG_DSBNO_AZURE_TENANT_ID }}
@@ -834,15 +861,39 @@ jobs:
           # out here, since a commit to the old repo's apps/<env>/ would reach nothing Argo CD reads. They get the
           # new repo's way instead, a pull request on bump/<app>/<env> that changes only tag.yaml, in the job
           # bump-new-gitops-repo ('bumps').
-          BUMPS="$(jq -c --argjson route "${ROUTE}" '[.[]
+          BUMPS="$(jq -c --argjson route "${ROUTE}" '
+            def envNames:
+              if type == "string" then
+                split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))
+              elif . == null then
+                env.STATIC_DEPLOY_ENVIRONMENTS_DEFAULT | split(",") | map(gsub("^\\s+|\\s+$"; ""))
+              else
+                [tostring]
+              end;
+            [.[]
             | ."application-name" as $app
             | ."application-version" as $tag
-            | (."static-deploy-environments" // "" | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != "")) | unique)[]
+            | (."static-deploy-environments" | envNames) as $envs
+            | (($envs
+              | if length == 0 then (env.STATIC_DEPLOY_ENVIRONMENTS_DEFAULT | split(",") | map(gsub("^\\s+|\\s+$"; ""))) else . end)
+              | unique)[]
             | select($route[$app][.] == "new") | {app: $app, env: ., tag: $tag}]' <<< "${DEPLOY}")"
-          DEPLOY="$(jq -c --argjson route "${ROUTE}" 'map(
+          DEPLOY="$(jq -c --argjson route "${ROUTE}" '
+            def envNames:
+              if type == "string" then
+                split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))
+              elif . == null then
+                env.STATIC_DEPLOY_ENVIRONMENTS_DEFAULT | split(",") | map(gsub("^\\s+|\\s+$"; ""))
+              else
+                [tostring]
+              end;
+            map(
               ."application-name" as $app
-              | ."static-deploy-environments" = ((."static-deploy-environments" // "" | split(",") | map(gsub("^\\s+|\\s+$"; ""))
-                  | map(select(. != "" and $route[$app][.] != "new"))) | join(","))
+              | (."static-deploy-environments" | envNames) as $envs
+              | (($envs
+                | if length == 0 then (env.STATIC_DEPLOY_ENVIRONMENTS_DEFAULT | split(",") | map(gsub("^\\s+|\\s+$"; ""))) else . end)) as $envs
+              | ."static-deploy-environments" = (($envs
+                  | map(select($route[$app][.] != "new" and $route[$app][.] != "skip"))) | join(","))
             ) | map(select(."static-deploy-environments" != ""))' <<< "${DEPLOY}")"
           echo "Apps to deploy to static environments in the old GitOps repo: $(jq -r 'map("\(."application-name") (\(."static-deploy-environments"))") | join(", ")' <<< "${DEPLOY}")"
           echo "Apps to bump by pull request in the new GitOps repo: $(jq -r 'map("\(.app) in \(.env) to \(.tag)") | join(", ")' <<< "${BUMPS}")"

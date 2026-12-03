@@ -154,7 +154,7 @@ The values are normalized to real booleans by `create-build-envs` and default to
 
 ### Static environments
 
-On a push to the default branch, the `deploy-to-static` job of `ci-cd-default.yml` deploys every app to the environments in its `static-deploy-environments` (default `dev`): it bumps the app's image tag in `apps/<env>/<app>/values.yaml` of `app-config-repo`, and Argo CD does the rest.
+On a push to the default branch, the reusable workflows deploy every app to the environments in its `static-deploy-environments`: `ci-cd-default.yml` defaults to `dev`, while `ci-cd-gitops.yml` defaults to `dev, test`. `ci-cd-default.yml` bumps the app's image tag in `apps/<env>/<app>/values.yaml` of `app-config-repo`, and Argo CD does the rest.
 
 #### Keeping an app out of them
 
@@ -167,7 +167,8 @@ apps: |
     pr-deploy-skip: true
 ```
 
-- An empty `static-deploy-environments` does not do this: it falls back to the default, `dev`.
+- A missing or exactly empty `static-deploy-environments` falls back to `dev` in `ci-cd-default.yml`. In `ci-cd-gitops.yml`, a missing value or a string containing only whitespace and commas falls back to `dev, test`.
+- A non-empty list is used without adding the default environments, but `static-deploy-skip: true` always wins and leaves the app out of every static environment.
 - To stop PR environments too, also set `pr-deploy-skip: true`, as above. It must be the YAML boolean, and no image is built for the app on pull requests then, unless `pr-image-build` is set (below).
 
 ### PR images for a PR environment elsewhere
@@ -204,7 +205,7 @@ jobs:
 
 ### ci-cd-gitops.yml: for app repos moving to the new GitOps repo
 
-`.github/workflows/ci-cd-gitops.yml` is `ci-cd-default.yml` for app repos whose envs move to a new GitOps repo, `dsb-norge/azure-kubernetes-ikt-app-platform-apps-config`, laid out `apps/<app>/<env>/`. It takes the same inputs, plus `pr-environments`, and does what `ci-cd-default.yml` does for every env that still lives in the old repo. `ci-cd-default.yml` is not changed by it, and its callers depend on nothing new.
+`.github/workflows/ci-cd-gitops.yml` is `ci-cd-default.yml` for app repos whose envs move to a new GitOps repo, `dsb-norge/azure-kubernetes-ikt-app-platform-apps-config`, laid out `apps/<app>/<env>/`. It takes the same inputs, plus `pr-environments`, and preserves the old repo's behavior for explicit static environment lists while using `dev, test` instead of `dev` when that list is omitted or whitespace-only. `ci-cd-default.yml` is not changed by it, and its callers depend on nothing new.
 
 ```yaml
 jobs:
@@ -222,14 +223,15 @@ jobs:
   - The step logs the answer per app.
   - Any answer from GitHub other than the directory or "not found" fails the run, rather than writing to the wrong repo.
   - An app name that can't be a directory there fails the run too.
-- **Switching changes nothing.** While all of an app's envs live in the old repo, this workflow does what `ci-cd-default.yml` does, so an app repo can switch any time before its env moves.
+- **Switching can happen before an env moves.** Explicit `static-deploy-environments` lists route and deploy as before. An omitted or whitespace-only list uses this workflow's `dev, test` default rather than `ci-cd-default.yml`'s `dev`, and a skipped app still goes to no static environment.
 - **Moving an env changes no app repo.** An env moves when its conversion pull request merges into the new repo, creating `apps/<app>/<env>/` for every app. From the next run on, every app repo on this workflow takes the new repo's way for that env. So every app repo that deploys to an env must be on this workflow before that env moves.
-- **Static environments.** On a push, each app's `static-deploy-environments` in the old repo are deployed as before, by the same commit to the old repo. Those in the new repo are left out of that commit and bumped by pull request instead, in the job `bump-new-gitops-repo`, one matrix entry per app and env:
+- **Static environments.** On a push, an app with no `static-deploy-environments` (including a value empty after trimming) gets `dev, test`; a non-empty explicit list is unchanged. `static-deploy-skip: true` still wins and excludes the app from every static environment. Each app's environments in the old repo are deployed by the same commit as before. Those in the new repo are left out of that commit and bumped by pull request instead, in the job `bump-new-gitops-repo`, one matrix entry per app and env:
+  - When `test` comes from this default and `apps/<app>/test/` does not exist in the new repo, a push or manual run warns, names the app, and skips test. It never sends that defaulted test to the old repo. Test will deploy once that directory exists in the new GitOps repo; set `static-deploy-environments: dev` to silence the warning.
   - The branch `bump/<app>/<env>` is reset to the new repo's `main`, with one commit that changes only `apps/<app>/<env>/tag.yaml`, the tag on the line marked `# replaced-by-auto-bumper` set to the build's version. It is force-pushed, a pull request is opened if none is open, and auto-merge (rebase) is enabled, so it merges itself once the repo's checks pass. A newer build's bump replaces an older one's on the same branch.
   - When the new repo's `main` holds that version already, nothing is pushed and no pull request is opened. A bump pull request already open for that app and env is left as it is: a build never closes one.
   - A build never bumps back. A version older than the one the new repo's `main` holds, or than the one an open bump pull request for that app and env holds, changes nothing, and the job succeeds with a warning naming both versions. Versions are compared as `<yyyy>.<mm>.<dd>.<n>`, part by part as numbers; one of another form is compared with nothing and bumped. The versions come from the build runner's clock, so a change of the runner's clock or time zone can make a newer build look older: the warning is how that shows.
   - One bump of an app's env runs at a time in a repo (`concurrency`, never cancelled in progress); a newer run's bump waits for the running one and replaces an older one still waiting. The replaced job ends cancelled, so `ci-cd-conclusion` fails and the older run shows red, although nothing went wrong: the newer run bumps in its place. **The caller's builds of its default branch must run one at a time**, as the old repo's deploy already needs: give the calling workflow a `concurrency` group for pushes to that branch.
-  - Which envs a build bumps is decided as before: `static-deploy-environments`, `static-deploy-skip`, and deploying only from the default branch unless `static-deploy-from-default-branch-only: false`.
+  - Which envs a build bumps is decided from the workflow's `dev, test` default or an explicit `static-deploy-environments`, then `static-deploy-skip`, GitOps routing, and deploying only from the default branch unless `static-deploy-from-default-branch-only: false`.
   - It runs as the org's CI/CD App (`ORG_CICD_APP_*`), with a token scoped to the new repo, `contents: write` and `pull_requests: write`; not as `GITHUB_TOKEN`, since the new repo's required checks don't run on events made with it. The App's commit and pull request are its bot user's.
   - The bump is the action `bump` that the job uses, which also makes the new repo's "Bump version" pull requests, so every bump pull request there has one shape. Test's bumps use the action at the reconciler's `main` and every other env's at its `release` (the reconciler's two channels, its design 4.7 and R100), so a change to the bump reaches test first and dev and prod only once released. It needs the runner's `python3`, 3.12 or later, and nothing installed.
   - The job's result counts in `ci-cd-conclusion`.
