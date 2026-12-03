@@ -40,6 +40,9 @@ on:
           Required fields are:
             - application-name        - string
           For optional fields see possible inputs to the create-build-envs action.
+          static-deploy-environments defaults to 'dev' in this workflow. An app's non-empty
+          list is used as written; 'static-deploy-skip: true' leaves it out of every static
+          environment.
         required: true
       runs-on:
         type: string
