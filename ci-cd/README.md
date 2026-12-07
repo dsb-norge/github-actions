@@ -249,6 +249,7 @@ jobs:
   - GitHub reads every called workflow, and checks its access and permissions, when a run starts and before any job's `if`. So this holds for every caller of `ci-cd-gitops.yml`, with or without `pr-environments`.
   - That is why `pr-environment.yml` is called from this file and not from `ci-cd-default.yml`.
   - The same private repo's action `bump` is fetched only when a job uses it, with the same access.
+- **The org's CI/CD App** signs in by its client ID: every token in this workflow comes from `vars.ORG_CICD_APP_CLIENT_ID`, with `vars.ORG_CICD_APP_INSTALLATION_ID` and `secrets.ORG_CICD_APP_PRIVATE_KEY`, through `get-github-app-installation-token`'s `github-app-client-id`. `ci-cd-default.yml` keeps the app ID, `vars.ORG_CICD_APP_ID`.
 - **The Azure identities this workflow signs in as** (ACR push and delete, and dev's AKS for PR environments) must trust this workflow file, as they trust `ci-cd-default.yml`.
 - **The end shape.**
   - After dev has moved: the old dev PR environment and dev's old-repo deploy come out of this file.

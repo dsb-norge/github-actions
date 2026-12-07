@@ -38,7 +38,7 @@ name: "DSB Build, push and deploy (GitOps)"
 # The app must at minimum have 'contents: write' permissions in the application config repo(s) of the calling workflow.
 #
 # The following variables must available in the github 'vars' context:
-#   - vars.ORG_CICD_APP_ID                    <-- app id from here: https://github.com/organizations/dsb-norge/settings/apps/dsb-norge-cicd-access
+#   - vars.ORG_CICD_APP_CLIENT_ID             <-- app client id from here: https://github.com/organizations/dsb-norge/settings/apps/dsb-norge-cicd-access
 #   - vars.ORG_CICD_APP_INSTALLATION_ID       <-- app installation id found in url if you "configure" the app 'dsb-norge-cicd-access' from here: https://github.com/organizations/dsb-norge/settings/installations
 #   - vars.ORG_DSBNO_AZURE_TENANT_ID          <-- Azure tenant ID for passwordless login to AKS and ACR
 #   - vars.ORG_AKS_DEV_SUBSCRIPTION_ID        <-- Azure subscription ID for the dev AKS instance
@@ -185,7 +185,7 @@ jobs:
         id: gitops-auth
         uses: dsb-norge/github-actions/get-github-app-installation-token@v4
         with:
-          github-app-id: ${{ vars.ORG_CICD_APP_ID }}
+          github-app-client-id: ${{ vars.ORG_CICD_APP_CLIENT_ID }}
           github-app-installation-id: ${{ vars.ORG_CICD_APP_INSTALLATION_ID }}
           github-app-private-key: "${{ secrets.ORG_CICD_APP_PRIVATE_KEY }}"
           # Scoped down to reading the one repo the next step looks in.
@@ -330,7 +330,7 @@ jobs:
         id: auth
         uses: dsb-norge/github-actions/get-github-app-installation-token@v4
         with:
-          github-app-id: ${{ vars.ORG_CICD_APP_ID }}
+          github-app-client-id: ${{ vars.ORG_CICD_APP_CLIENT_ID }}
           github-app-installation-id: ${{ vars.ORG_CICD_APP_INSTALLATION_ID }}
           github-app-private-key: "${{ secrets.ORG_CICD_APP_PRIVATE_KEY }}"
 
@@ -725,7 +725,7 @@ jobs:
         id: auth
         uses: dsb-norge/github-actions/get-github-app-installation-token@v4
         with:
-          github-app-id: ${{ vars.ORG_CICD_APP_ID }}
+          github-app-client-id: ${{ vars.ORG_CICD_APP_CLIENT_ID }}
           github-app-installation-id: ${{ vars.ORG_CICD_APP_INSTALLATION_ID }}
           github-app-private-key: "${{ secrets.ORG_CICD_APP_PRIVATE_KEY }}"
 
@@ -915,7 +915,7 @@ jobs:
         if: steps.deploy-static-check.outputs.result == 'true' && steps.static-deploy-apps.outputs.has-apps == 'true'
         uses: dsb-norge/github-actions/get-github-app-installation-token@v4
         with:
-          github-app-id: ${{ vars.ORG_CICD_APP_ID }}
+          github-app-client-id: ${{ vars.ORG_CICD_APP_CLIENT_ID }}
           github-app-installation-id: ${{ vars.ORG_CICD_APP_INSTALLATION_ID }}
           github-app-private-key: "${{ secrets.ORG_CICD_APP_PRIVATE_KEY }}"
 
@@ -981,7 +981,7 @@ jobs:
         id: auth
         uses: dsb-norge/github-actions/get-github-app-installation-token@v4
         with:
-          github-app-id: ${{ vars.ORG_CICD_APP_ID }}
+          github-app-client-id: ${{ vars.ORG_CICD_APP_CLIENT_ID }}
           github-app-installation-id: ${{ vars.ORG_CICD_APP_INSTALLATION_ID }}
           github-app-private-key: "${{ secrets.ORG_CICD_APP_PRIVATE_KEY }}"
           # Scoped down to the one repo, to push the bump branch and open and auto-merge its pull request.

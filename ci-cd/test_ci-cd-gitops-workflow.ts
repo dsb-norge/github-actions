@@ -301,3 +301,17 @@ Deno.test('ci-cd-gitops static routing keeps explicit test and lets skip win', a
   assert(!getOutput(result.output, 'json-array').includes('skipped-app'))
   assertStringIncludes(result.stdout, "Left out of the deploy to static environments, 'static-deploy-skip' is set: skipped-app")
 })
+
+Deno.test('ci-cd-gitops takes every CI/CD App token by the client ID', async () => {
+  const text = await Deno.readTextFile(gitopsWorkflowPath)
+  const workflow = parseYaml(text) as Workflow
+  const tokenSteps = Object.values(workflow.jobs).flatMap((job) => job.steps ?? []).filter((step) => step.uses?.startsWith('dsb-norge/github-actions/get-github-app-installation-token@'))
+  assertEquals(tokenSteps.length, 5)
+  for (const step of tokenSteps) {
+    assertEquals(step.with?.['github-app-client-id'], '${{ vars.ORG_CICD_APP_CLIENT_ID }}')
+    assertEquals(step.with?.['github-app-id'], undefined)
+    assertEquals(step.with?.['github-app-installation-id'], '${{ vars.ORG_CICD_APP_INSTALLATION_ID }}')
+  }
+  assert(!text.includes('ORG_CICD_APP_ID'), 'ci-cd-gitops.yml still names ORG_CICD_APP_ID')
+  assertStringIncludes(text, '#   - vars.ORG_CICD_APP_CLIENT_ID ')
+})
