@@ -680,7 +680,12 @@ jobs:
 
       - name: "🗑 Teardown: 🌍 of ephemeral PR environment"
         id: ephemeral-teardown
-        if: github.event_name == 'pull_request' && github.event.action == 'closed'
+        if: |
+          github.event_name == 'pull_request'
+          && github.event.action == 'closed'
+          && fromJSON(needs.create-matrix.outputs.route)[matrix.app-vars.application-name].dev == 'old'
+        # Only while the app's dev lives in the old GitOps repo ('route'), as the deploy above. Once it has moved, the
+        # job pr-environment-dev tears the PR environment down, its credentials with it.
         uses: dsb-norge/github-actions/ci-cd/teardown-pr-environment@v4
         with:
           dsb-build-envs: ${{ steps.build-env.outputs.json }}

@@ -239,7 +239,7 @@ jobs:
   - **A green run doesn't mean the env is deployed.** The job succeeds once the pull request is open and set to merge itself. It merges only when the new repo's checks pass, and it may wait on them, or stay open when auto-merge is refused (the job then warns). Argo CD deploys the version once the pull request has merged.
   - **A failure in the old repo's deploy skips every bump of that run.** The job needs `deploy-to-static`, so when that job fails, no env in the new repo is bumped by that run either.
 - **PR environments.** Each app without `pr-deploy-skip: true` gets its PR environment in dev, the way that matches where its dev lives (`route`):
-  - Dev in the old repo: as `ci-cd-default.yml` deploys it.
+  - Dev in the old repo: as `ci-cd-default.yml` deploys it, and tears it down on close. Once the app's dev has moved, this teardown no longer runs, for the job below tears down.
   - Dev in the new repo: through the reusable workflow `pr-environment.yml` in `dsb-infra/entra-id-terraform-ikt-app-platform-app-registrations`, at its `release` branch, the reconciler's released code, in the job `pr-environment-dev`.
     - The app's PR image is built as before.
     - Its `pr-deploy-additional-helm-values` and `pr-deploy-app-config-branch` are ignored, since the PR environment is derived from the app's config in the new repo; the run logs which apps that applies to.
