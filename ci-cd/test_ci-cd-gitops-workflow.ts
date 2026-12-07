@@ -514,7 +514,7 @@ Deno.test("ci-cd-gitops reads a fork's PR environments' config from the default 
   }
 })
 
-Deno.test("ci-cd-gitops logs an app's config branch setting as ignored by its PR environment in dev", async () => {
+Deno.test("ci-cd-gitops logs an app's config branch and comment text as ignored by its PR environment in dev", async () => {
   const result = await runStep(
     await routeStepRun(),
     {
@@ -525,12 +525,14 @@ Deno.test("ci-cd-gitops logs an app's config branch setting as ignored by its PR
       APP_VARS_MATRIX: JSON.stringify({
         include: [
           { 'app-vars': { 'application-name': 'branch-app', 'pr-deploy-app-config-branch': 'my-config' } },
+          { 'app-vars': { 'application-name': 'comment-app', 'pr-deploy-comment-additional-text': 'Hello' } },
           { 'app-vars': { 'application-name': 'plain-app' } },
         ],
       }),
     },
   )
   assertStringIncludes(result.stdout, "'pr-deploy-app-config-branch' of branch-app\n")
+  assertStringIncludes(result.stdout, "'pr-deploy-comment-additional-text' of comment-app\n")
   assert(!result.stdout.includes('pr-deploy-additional-helm-values'))
 })
 

@@ -269,7 +269,7 @@ jobs:
           fi
           if [[ "${PR_APPS}" != '[]' ]]; then
             echo "PR environments in dev, through pr-environment.yml: $(jq -r 'map(.app) | join(", ")' <<< "${PR_APPS}")"
-            for KEY in pr-deploy-additional-helm-values pr-deploy-app-config-branch; do
+            for KEY in pr-deploy-additional-helm-values pr-deploy-app-config-branch pr-deploy-comment-additional-text; do
               IGNORED="$(jq -r --argjson apps "${PR_APPS}" --arg key "${KEY}" '[.include[]["app-vars"]
                 | select((."application-name" | IN($apps[].app)) and .[$key] != null)
                 | ."application-name"] | join(", ")' <<< "${APP_VARS_MATRIX}")"
