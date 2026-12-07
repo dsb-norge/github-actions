@@ -124,7 +124,8 @@ on:
           On a pull request that is not closed: the images built and pushed for it, as a JSON object
           '{"<application-name>": {"image": "<registry>/<repo>/<app>-pr-<number>", "tag": "<version>"}}'.
           An app is in it when it has changes and its PR image was built: without 'pr-deploy-skip', or
-          with 'pr-image-build: true'. '{}' when no app qualifies; empty when the job did not run.
+          with 'pr-image-build: true'. '{}' when no app qualifies; empty when the job did not run or
+          some app's build failed.
         value: ${{ jobs.pr-images.outputs.json }}
 
 env:
@@ -720,6 +721,35 @@ jobs:
           dsb-build-envs: ${{ steps.build-env.outputs.json }}
         continue-on-error: true
 
+      # The last steps of a pull request's build of an app whose PR environment runs in dev through pr-environment.yml,
+      # once every step before them succeeded: a marker artifact 'pr-built-<version>-<app>', by which pr-images tells
+      # the apps that built from those that didn't, so that one app's failed build leaves out that app alone. Nothing
+      # in it but the app's name. Other apps upload none, so a repo with no PR environment in dev runs as before.
+      # Markers belong to the run, and create-matrix keeps the version when jobs are re-run: "Re-run failed jobs"
+      # re-runs the failed builds, which record theirs, and pr-images reads them all; a re-run of pr-images or the PR
+      # environment job alone trusts the markers the builds left in their earlier attempt.
+      - name: "🏁 Record: the build succeeded"
+        id: built-marker
+        if: >-
+          success() && github.event_name == 'pull_request' && github.event.action != 'closed'
+          && contains(fromJSON(needs.create-matrix.outputs.pr-environment-dev-apps).*.app, matrix.app-vars.application-name)
+        env:
+          APP: ${{ matrix.app-vars.application-name }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/pr-built"
+          echo "${APP}" > "${RUNNER_TEMP}/pr-built/${APP}"
+          echo "path=${RUNNER_TEMP}/pr-built/${APP}" >> "${GITHUB_OUTPUT}"
+
+      - name: "🏁 Record: upload the marker"
+        if: steps.built-marker.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-built-${{ needs.create-matrix.outputs.applications-version }}-${{ matrix.app-vars.application-name }}
+          path: ${{ steps.built-marker.outputs.path }}
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true # a re-run job of the same run records the same build again
+
       - name: Notify Internal Status (app-build-finished)
         if: always()
         uses: dsb-norge/github-actions/ci-cd/notify-internal-status@v4
@@ -1066,9 +1096,17 @@ jobs:
   pr-images:
     name: List the PR images
     # For a caller that deploys the pull request somewhere else than the PR environment in dev,
-    # e.g. with 'pr-deploy-skip: true' and 'pr-image-build: true'. Reads back each app's non-secret
-    # build-envs, like deploy-to-static, and lists the images the build-deploy job pushed.
-    if: github.event_name == 'pull_request' && github.event.action != 'closed'
+    # e.g. with 'pr-deploy-skip: true' and 'pr-image-build: true', and for pr-environment-dev. Reads back each app's
+    # non-secret build-envs, like deploy-to-static, and lists the images the build-deploy job pushed, once every build
+    # succeeded. When the pull request has PR environments in dev, it also runs when some app's build failed, and lists
+    # for pr-environment-dev only the apps whose build succeeded, by the markers build-deploy uploads: one app's failed
+    # build leaves out that app alone, as the old PR environment in dev, deployed inside each app's own build job,
+    # does. Without PR environments in dev it runs only when every build succeeded, as it always has.
+    if: >-
+      ! cancelled()
+      && github.event_name == 'pull_request' && github.event.action != 'closed'
+      && needs.create-matrix.result == 'success'
+      && (needs.build-deploy.result == 'success' || needs.create-matrix.outputs.pr-environment-dev-apps != '[]')
     needs: [create-matrix, build-deploy]
     runs-on: ${{ inputs.runs-on }}
     defaults:
@@ -1077,6 +1115,7 @@ jobs:
     outputs:
       json: ${{ steps.pr-images.outputs.json }}
       pr-environment-json: ${{ steps.pr-images.outputs.pr-environment-json }}
+      pr-environment-apps: ${{ steps.pr-images.outputs.pr-environment-apps }}
     steps:
       - name: "🧹 Clean: 🏢 workspace"
         id: clean
@@ -1088,6 +1127,37 @@ jobs:
         with:
           build-envs-artifact-name-prefix: build-envs-${{ needs.create-matrix.outputs.applications-version }}
 
+      - name: "🏁 List the apps whose build succeeded"
+        id: built
+        # Only for PR environments in dev. By the markers build-deploy uploads at the end of the successful build of
+        # each app with one, 'pr-built-<version>-<app>', read through the API: an app with none failed or was
+        # cancelled. A failed read is tried three times, 10 seconds apart, but not on a 4xx answer; then it fails the
+        # job, rather than leave every app out.
+        if: needs.create-matrix.outputs.pr-environment-dev-apps != '[]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          PREFIX: pr-built-${{ needs.create-matrix.outputs.applications-version }}-
+          RETRY_DELAY_SECONDS: "10"
+        run: |
+          # List the apps whose build succeeded
+          for ATTEMPT in 1 2 3; do
+            if NAMES="$(gh api --paginate "repos/${REPOSITORY}/actions/runs/${RUN_ID}/artifacts?per_page=100" --jq '.artifacts[].name' 2> "${RUNNER_TEMP}/gh-artifacts-error.txt")"; then
+              break
+            fi
+            cat "${RUNNER_TEMP}/gh-artifacts-error.txt"
+            if grep -q 'HTTP 4[0-9][0-9]' "${RUNNER_TEMP}/gh-artifacts-error.txt" || [[ "${ATTEMPT}" == 3 ]]; then
+              echo "::error::Could not list the artifacts of this run, attempt ${ATTEMPT}"
+              exit 1
+            fi
+            echo "Listing the artifacts of this run failed, attempt ${ATTEMPT}; trying again in ${RETRY_DELAY_SECONDS} seconds"
+            sleep "${RETRY_DELAY_SECONDS}"
+          done
+          BUILT="$(jq -Rnc --arg prefix "${PREFIX}" '[inputs | select(startswith($prefix)) | ltrimstr($prefix)] | unique' <<< "${NAMES}")"
+          echo "Apps whose build succeeded: $(jq -r 'join(", ")' <<< "${BUILT}")"
+          echo "apps=${BUILT}" >> "${GITHUB_OUTPUT}"
+
       - name: "🐳 List the images pushed for the pull request"
         id: pr-images
         # The same conditions as the image build steps of build-deploy: an app with changes, of a type
@@ -1095,6 +1165,8 @@ jobs:
         # 'pr-image-build' is set (normalized to a boolean by create-build-envs).
         env:
           JSON_ARRAY: ${{ steps.read-build-envs.outputs.json-array }}
+          BUILD_RESULT: ${{ needs.build-deploy.result }}
+          BUILT_APPS: ${{ steps.built.outputs.apps }}
           PR_ENVIRONMENT_APPS: ${{ needs.create-matrix.outputs.pr-environment-dev-apps }}
         run: |
           # List the images pushed for the pull request
@@ -1105,18 +1177,38 @@ jobs:
               and (."pr-deploy-skip" != true or ."pr-image-build" == true)
             ) | {key: ."application-name", value: {image: ."application-image-id", tag: ."application-version"}})
             | from_entries' <<< "${JSON_ARRAY}")"
-          echo "Images pushed for the pull request: ${JSON}"
-          echo "json=${JSON}" >> "${GITHUB_OUTPUT}"
-          # The same, cut down to the apps whose PR environments run through pr-environment.yml, which refuses an
-          # image of an app it is not given.
-          PR_ENVIRONMENT_JSON="$(jq -c --argjson apps "${PR_ENVIRONMENT_APPS:-[]}" 'with_entries(select(.key | IN($apps[].app)))' <<< "${JSON}")"
-          echo "pr-environment-json=${PR_ENVIRONMENT_JSON}" >> "${GITHUB_OUTPUT}"
+          # The output 'pr-images' as it always was: set only when every build succeeded.
+          if [[ "${BUILD_RESULT}" == "success" ]]; then
+            echo "Images pushed for the pull request: ${JSON}"
+            echo "json=${JSON}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "Not every build succeeded: the output 'pr-images' is left empty, as when this job does not run"
+          fi
+          # The apps whose PR environments run in dev through pr-environment.yml and whose build succeeded, and their
+          # images, which that file refuses for an app it is not given. An app whose build failed keeps the PR
+          # environment it has, if any, until a build succeeds or the pull request closes.
+          PR_APPS='[]'
+          if [[ "${PR_ENVIRONMENT_APPS:-[]}" != '[]' ]]; then
+            FAILED="$(jq -r --argjson built "${BUILT_APPS}" '[.[].app | select(IN($built[]) | not)] | join(", ")' <<< "${PR_ENVIRONMENT_APPS}")"
+            if [[ -n "${FAILED}" ]]; then
+              echo "Left out of the PR environments in dev, their build did not succeed: ${FAILED}"
+            fi
+            PR_APPS="$(jq -c --argjson built "${BUILT_APPS}" '[.[] | select(.app | IN($built[]))]' <<< "${PR_ENVIRONMENT_APPS}")"
+            echo "PR environments in dev to deploy: $(jq -r 'map(.app) | join(", ")' <<< "${PR_APPS}")"
+          fi
+          PR_ENVIRONMENT_JSON="$(jq -c --argjson apps "${PR_APPS}" 'with_entries(select(.key | IN($apps[].app)))' <<< "${JSON}")"
+          {
+            echo "pr-environment-apps=${PR_APPS}"
+            echo "pr-environment-json=${PR_ENVIRONMENT_JSON}"
+          } >> "${GITHUB_OUTPUT}"
 
   pr-environment-dev:
     name: PR environment in dev
     # The pull request's environment in dev for the apps whose dev lives in the new GitOps repo (create-matrix,
     # 'route'), by pr-environment.yml, with the config branch create-matrix found, if any. It deploys after pr-images,
-    # with the pull request's images; on close it tears down, as it reads the event itself. It names its own env,
+    # the apps whose build succeeded, with their images: one app's failed build leaves out that app alone, and when no
+    # app built, the job doesn't run. On close it tears down every listed app, whatever the builds, as it reads the
+    # event itself. It names its own env,
     # identities and runner, and is called at release, the only ref dev's identities trust. Pull requests opened by
     # the two bots get none, whoever pushes to or closes them. An app that leaves the list while its pull request is
     # open (it gains 'pr-deploy-skip: true', or leaves 'apps') is not torn down here on close: the new GitOps repo's
@@ -1134,7 +1226,10 @@ jobs:
       && github.event.pull_request.user.login != 'dependabot[bot]' && github.event.pull_request.user.login != 'renovate[bot]'
       && needs.create-matrix.result == 'success'
       && needs.create-matrix.outputs.pr-environment-dev-apps != '[]'
-      && (github.event.action == 'closed' || needs.pr-images.result == 'success')
+      && (
+        github.event.action == 'closed'
+        || (needs.pr-images.result == 'success' && needs.pr-images.outputs.pr-environment-apps != '[]')
+      )
     uses: dsb-infra/entra-id-terraform-ikt-app-platform-app-registrations/.github/workflows/pr-environment.yml@release
     secrets: inherit # the org's CI/CD App reads the GitOps repo
     permissions:
@@ -1142,7 +1237,10 @@ jobs:
       contents: read
       pull-requests: write
     with:
-      apps: ${{ needs.create-matrix.outputs.pr-environment-dev-apps }}
+      apps: >-
+        ${{ github.event.action == 'closed'
+          && needs.create-matrix.outputs.pr-environment-dev-apps
+          || needs.pr-images.outputs.pr-environment-apps }}
       images: ${{ needs.pr-images.outputs.pr-environment-json }}
       pr-number: ${{ github.event.pull_request.number }}
       config-ref: ${{ needs.create-matrix.outputs.pr-environment-dev-config-ref }}

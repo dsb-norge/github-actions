@@ -53,8 +53,11 @@ function getStep(workflow: Workflow, jobName: string, stepId: string): WorkflowS
 
 // The fake gh answers a request for repos/<repo>/git/ref/heads/<branch> from gitRefs, keyed by <branch> as it
 // stands in the path: the value is what 'gh api --jq .ref' prints, or, when it starts with 'HTTP ', the status of a
-// failed request. A branch not in it is not found. Any other request is a directory of the new GitOps repo, but for
-// test of the apps in missingTestApps and for dev of those in missingDevApps.
+// failed request. A branch not in it is not found. A request for a run's artifacts prints the names in the env's
+// FAKE_ARTIFACTS, one per line, as 'gh api --jq .artifacts[].name' does; with FAKE_ARTIFACTS_FAIL, an answer such as
+// 'HTTP 502', it fails, the first FAKE_ARTIFACTS_FAIL_TIMES times if set, else every time. Any
+// other request is a directory of the new GitOps repo, but for test of the apps in missingTestApps and for dev of
+// those in missingDevApps.
 async function runStepRaw(
   run: string,
   environment: Record<string, string>,
@@ -76,7 +79,19 @@ async function runStepRaw(
     `#!/usr/bin/env bash
 set -euo pipefail
 echo "$*" >> ${JSON.stringify(ghLog)}
-request="$2"
+if [[ "$1 $2" == "api --paginate" ]]; then request="$3"; else request="$2"; fi
+if [[ "$request" == repos/*/*/actions/runs/*/artifacts* ]]; then
+  if [[ -n "\${FAKE_ARTIFACTS_FAIL:-}" ]]; then
+    failures="$(cat "\${RUNNER_TEMP}/fake-artifacts-failures" 2> /dev/null || echo 0)"
+    if [[ -z "\${FAKE_ARTIFACTS_FAIL_TIMES:-}" || "$failures" -lt "\${FAKE_ARTIFACTS_FAIL_TIMES}" ]]; then
+      echo "$((failures + 1))" > "\${RUNNER_TEMP}/fake-artifacts-failures"
+      echo "gh: failed (\${FAKE_ARTIFACTS_FAIL})" >&2
+      exit 1
+    fi
+  fi
+  if [[ -n "\${FAKE_ARTIFACTS:-}" ]]; then printf '%s\n' "\${FAKE_ARTIFACTS}"; fi
+  exit 0
+fi
 if [[ "$request" == repos/*/*/git/ref/heads/* ]]; then
   case "\${request#repos/*/*/git/ref/heads/}" in
 ${refCases}
@@ -135,6 +150,11 @@ async function runStep(
   const result = await runStepRaw(run, environment, missingTestApps, gitRefs, missingDevApps)
   assert(result.success, `Workflow step failed.\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`)
   return result
+}
+
+// An expression with its whitespace collapsed, and none just inside parentheses, to compare it whole.
+function normalize(expression: string | undefined): string {
+  return (expression ?? '').trim().replace(/\s+/g, ' ').replace(/\( /g, '(').replace(/ \)/g, ')')
 }
 
 function getOutput(output: string, name: string): string {
@@ -549,25 +569,162 @@ Deno.test('ci-cd-gitops fails a run that still passes pr-environments', async ()
   assertEquals(input.required, false)
 })
 
-Deno.test('ci-cd-gitops cuts the PR images to the apps whose PR environments run in dev', async () => {
-  const workflow = await readWorkflow(gitopsWorkflowPath)
-  const run = getStep(workflow, 'pr-images', 'pr-images').run
-  assert(run)
-  const image = (app: string) => ({
+const DEV_APPS_EXPRESSION = 'fromJSON(needs.create-matrix.outputs.pr-environment-dev-apps)'
+
+function prImage(app: string, hasChanges = true) {
+  return {
     'application-name': app,
-    'has-changes': true,
+    'has-changes': hasChanges,
     'application-type': 'spring-boot',
     'application-image-id': `acr.example/repo/${app}-pr-7`,
     'application-version': 'pr-7-1',
-  })
+  }
+}
+
+Deno.test('ci-cd-gitops lists the PR images as before for a pull request with no PR environment in dev', async () => {
+  const workflow = await readWorkflow(gitopsWorkflowPath)
+  const run = getStep(workflow, 'pr-images', 'pr-images').run
+  assert(run)
+  // The listing of the markers is skipped then, so BUILT_APPS is empty
   const result = await runStep(run, {
-    JSON_ARRAY: JSON.stringify([image('dev-app'), image('old-app')]),
+    JSON_ARRAY: JSON.stringify([prImage('a-app'), prImage('b-app'), prImage('c-app', false)]),
+    BUILD_RESULT: 'success',
+    BUILT_APPS: '',
+    PR_ENVIRONMENT_APPS: '[]',
+  })
+  assertEquals(JSON.parse(getOutput(result.output, 'json')), {
+    'a-app': { image: 'acr.example/repo/a-app-pr-7', tag: 'pr-7-1' },
+    'b-app': { image: 'acr.example/repo/b-app-pr-7', tag: 'pr-7-1' },
+  })
+  assertEquals(getOutput(result.output, 'pr-environment-apps'), '[]')
+  assertEquals(getOutput(result.output, 'pr-environment-json'), '{}')
+  assert(!result.stdout.includes('Left out'))
+})
+
+Deno.test('ci-cd-gitops cuts the PR environments in dev to the apps whose build succeeded', async () => {
+  const workflow = await readWorkflow(gitopsWorkflowPath)
+  const run = getStep(workflow, 'pr-images', 'pr-images').run
+  assert(run)
+  const allBuilt = await runStep(run, {
+    JSON_ARRAY: JSON.stringify([prImage('dev-app'), prImage('old-app')]),
+    BUILD_RESULT: 'success',
+    BUILT_APPS: JSON.stringify(['dev-app']),
     PR_ENVIRONMENT_APPS: JSON.stringify([{ app: 'dev-app' }]),
   })
-  assertEquals(Object.keys(JSON.parse(getOutput(result.output, 'json'))), ['dev-app', 'old-app'])
-  assertEquals(JSON.parse(getOutput(result.output, 'pr-environment-json')), {
+  assertEquals(Object.keys(JSON.parse(getOutput(allBuilt.output, 'json'))), ['dev-app', 'old-app'])
+  assertEquals(JSON.parse(getOutput(allBuilt.output, 'pr-environment-apps')), [{ app: 'dev-app' }])
+  assertEquals(JSON.parse(getOutput(allBuilt.output, 'pr-environment-json')), {
     'dev-app': { image: 'acr.example/repo/dev-app-pr-7', tag: 'pr-7-1' },
   })
+  assert(!allBuilt.stdout.includes('Left out'))
+
+  // failed-app's build failed: it is left out of the PR environments in dev, and the others go on. An app without
+  // changes that built (unchanged-app) is deployed with the image its config names, so it has no image here. The
+  // output pr-images stays empty, as when the job didn't run.
+  const oneFailed = await runStep(run, {
+    JSON_ARRAY: JSON.stringify([prImage('dev-app'), prImage('failed-app'), prImage('old-app'), prImage('unchanged-app', false)]),
+    BUILD_RESULT: 'failure',
+    BUILT_APPS: JSON.stringify(['dev-app', 'unchanged-app']),
+    PR_ENVIRONMENT_APPS: JSON.stringify([{ app: 'dev-app' }, { app: 'failed-app' }, { app: 'unchanged-app' }]),
+  })
+  assert(!oneFailed.output.split('\n').some((line) => line.startsWith('json=')), 'The output pr-images is left empty when a build failed')
+  assertEquals(JSON.parse(getOutput(oneFailed.output, 'pr-environment-apps')), [{ app: 'dev-app' }, { app: 'unchanged-app' }])
+  assertEquals(JSON.parse(getOutput(oneFailed.output, 'pr-environment-json')), {
+    'dev-app': { image: 'acr.example/repo/dev-app-pr-7', tag: 'pr-7-1' },
+  })
+  assertStringIncludes(oneFailed.stdout, 'their build did not succeed: failed-app\n')
+
+  const noneBuilt = await runStep(run, {
+    JSON_ARRAY: JSON.stringify([prImage('dev-app')]),
+    BUILD_RESULT: 'failure',
+    BUILT_APPS: '[]',
+    PR_ENVIRONMENT_APPS: JSON.stringify([{ app: 'dev-app' }]),
+  })
+  assertEquals(getOutput(noneBuilt.output, 'pr-environment-apps'), '[]')
+  assertEquals(getOutput(noneBuilt.output, 'pr-environment-json'), '{}')
+})
+
+Deno.test('ci-cd-gitops lists the apps whose build succeeded by the markers of this version', async () => {
+  const workflow = await readWorkflow(gitopsWorkflowPath)
+  const step = getStep(workflow, 'pr-images', 'built') as WorkflowStep & { env?: Record<string, string>; if?: string }
+  assert(step.run)
+  assertEquals(step.if, "needs.create-matrix.outputs.pr-environment-dev-apps != '[]'")
+  assertEquals(step.env?.['PREFIX'], 'pr-built-${{ needs.create-matrix.outputs.applications-version }}-')
+  assertEquals(step.env?.['RETRY_DELAY_SECONDS'], '10')
+  const environment = { REPOSITORY: 'dsb-norge/some-app', RUN_ID: '42', PREFIX: 'pr-built-pr-7-1-', RETRY_DELAY_SECONDS: '0' }
+  const call = 'api --paginate repos/dsb-norge/some-app/actions/runs/42/artifacts?per_page=100 --jq .artifacts[].name'
+  const artifacts = [
+    'build-envs-pr-7-1-a-app',
+    'pr-built-pr-7-1-a-app',
+    'pr-built-pr-7-1-b-app',
+    'pr-built-pr-7-1-b-app',
+    'pr-built-pr-6-1-c-app',
+    'sbom-a-app',
+  ].join('\n')
+  const result = await runStep(step.run, { ...environment, FAKE_ARTIFACTS: artifacts })
+  assertEquals(JSON.parse(getOutput(result.output, 'apps')), ['a-app', 'b-app'])
+  assertEquals(result.ghCalls, [call])
+
+  const none = await runStep(step.run, environment)
+  assertEquals(getOutput(none.output, 'apps'), '[]')
+
+  // A transient failure is tried again, up to three times in all
+  const retried = await runStep(step.run, { ...environment, FAKE_ARTIFACTS: artifacts, FAKE_ARTIFACTS_FAIL: 'HTTP 502', FAKE_ARTIFACTS_FAIL_TIMES: '2' })
+  assertEquals(JSON.parse(getOutput(retried.output, 'apps')), ['a-app', 'b-app'])
+  assertEquals(retried.ghCalls, [call, call, call])
+  assertStringIncludes(retried.stdout, 'trying again in 0 seconds')
+
+  const failed = await runStepRaw(step.run, { ...environment, FAKE_ARTIFACTS_FAIL: 'HTTP 502' })
+  assert(!failed.success, 'A failed read of the markers fails the step, rather than leaving every app out')
+  assertEquals(failed.ghCalls.length, 3)
+  assert(!failed.output.includes('apps='))
+
+  const refused = await runStepRaw(step.run, { ...environment, FAKE_ARTIFACTS_FAIL: 'HTTP 403' })
+  assert(!refused.success)
+  assertEquals(refused.ghCalls.length, 1, 'A 4xx answer is not tried again')
+})
+
+Deno.test('ci-cd-gitops records the successful build of an app with a PR environment in dev at the end of its job', async () => {
+  const workflow = await readWorkflow(gitopsWorkflowPath)
+  const steps = (workflow.jobs['build-deploy'].steps ?? []) as (WorkflowStep & { if?: string; name?: string })[]
+  const write = steps.findIndex((step) => step.id === 'built-marker')
+  const upload = write + 1
+  assert(write > 0)
+  assertEquals(
+    normalize(steps[write].if),
+    "success() && github.event_name == 'pull_request' && github.event.action != 'closed' && " +
+      `contains(${DEV_APPS_EXPRESSION}.*.app, matrix.app-vars.application-name)`,
+  )
+  assertEquals(steps[upload].if, "steps.built-marker.outcome == 'success'")
+  assertEquals(steps[upload].uses, 'actions/upload-artifact@v7')
+  assertEquals(steps[upload].with?.['name'], 'pr-built-${{ needs.create-matrix.outputs.applications-version }}-${{ matrix.app-vars.application-name }}')
+  assertEquals(steps[upload].with?.['path'], '${{ steps.built-marker.outputs.path }}')
+  // After every step of the build, so that any of them failing leaves the app out: only the status notification,
+  // which runs always, comes after.
+  assertEquals(steps.slice(upload + 1).map((step) => step.if), ['always()'])
+
+  assert(steps[write].run)
+  const result = await runStep(steps[write].run, { APP: 'a-app' })
+  const path = getOutput(result.output, 'path')
+  assert(path.endsWith('/pr-built/a-app'))
+})
+
+Deno.test('ci-cd-gitops runs pr-images after failed builds only for PR environments in dev, and deploys the apps that built', async () => {
+  const workflow = await readWorkflow(gitopsWorkflowPath)
+  const prImages = workflow.jobs['pr-images']
+  assertEquals(prImages.needs, ['create-matrix', 'build-deploy'])
+  // Without PR environments in dev, as v4: every build succeeded (and nothing cancelled, which success() implied)
+  assertEquals(
+    normalize(prImages.if),
+    "! cancelled() && github.event_name == 'pull_request' && github.event.action != 'closed' && needs.create-matrix.result == 'success' && " +
+      "(needs.build-deploy.result == 'success' || needs.create-matrix.outputs.pr-environment-dev-apps != '[]')",
+  )
+  const job = workflow.jobs['pr-environment-dev']
+  // On close, every app create-matrix lists, whatever the builds (pr-images doesn't run then); else those that built.
+  assertEquals(
+    normalize(String(job.with?.['apps'])),
+    "${{ github.event.action == 'closed' && needs.create-matrix.outputs.pr-environment-dev-apps || needs.pr-images.outputs.pr-environment-apps }}",
+  )
 })
 
 Deno.test('ci-cd-gitops calls pr-environment.yml for dev, and for test no more', async () => {
@@ -579,25 +736,28 @@ Deno.test('ci-cd-gitops calls pr-environment.yml for dev, and for test no more',
   assertEquals(job.needs, ['create-matrix', 'pr-images'])
   assertEquals(job.secrets, 'inherit')
   assertEquals(job.permissions, { 'id-token': 'write', contents: 'read', 'pull-requests': 'write' })
-  assertEquals(job.with, {
-    apps: '${{ needs.create-matrix.outputs.pr-environment-dev-apps }}',
+  assertEquals({ ...job.with, apps: normalize(String(job.with?.['apps'])) }, {
+    apps: "${{ github.event.action == 'closed' && needs.create-matrix.outputs.pr-environment-dev-apps || needs.pr-images.outputs.pr-environment-apps }}",
     images: '${{ needs.pr-images.outputs.pr-environment-json }}',
     'pr-number': '${{ github.event.pull_request.number }}',
     'config-ref': '${{ needs.create-matrix.outputs.pr-environment-dev-config-ref }}',
   })
   // The whole condition, term by term: any term added, dropped or changed fails here. The bots are the pull request's
   // author, not the actor, so a person closing or pushing to a bot's pull request starts no PR environment either.
-  assert(job.if)
-  assertEquals(job.if.trim().split(/\s*&&\s*/), [
-    '! cancelled()',
-    "github.event_name == 'pull_request'",
-    `contains(fromJSON('["opened", "synchronize", "reopened", "closed"]'), github.event.action)`,
-    "github.event.pull_request.user.login != 'dependabot[bot]'",
-    "github.event.pull_request.user.login != 'renovate[bot]'",
-    "needs.create-matrix.result == 'success'",
-    "needs.create-matrix.outputs.pr-environment-dev-apps != '[]'",
-    "(github.event.action == 'closed' || needs.pr-images.result == 'success')",
-  ])
+  assertEquals(
+    normalize(job.if),
+    [
+      '! cancelled()',
+      "github.event_name == 'pull_request'",
+      `contains(fromJSON('["opened", "synchronize", "reopened", "closed"]'), github.event.action)`,
+      "github.event.pull_request.user.login != 'dependabot[bot]'",
+      "github.event.pull_request.user.login != 'renovate[bot]'",
+      "needs.create-matrix.result == 'success'",
+      "needs.create-matrix.outputs.pr-environment-dev-apps != '[]'",
+      // On close it tears down whatever the builds; else it deploys only when some app built
+      "(github.event.action == 'closed' || (needs.pr-images.result == 'success' && needs.pr-images.outputs.pr-environment-apps != '[]'))",
+    ].join(' && '),
+  )
 
   const conclusion = workflow.jobs['ci-cd-conclusion'].needs
   assert(Array.isArray(conclusion))
