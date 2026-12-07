@@ -5,9 +5,17 @@ description: |
 inputs:
   github-app-id:
     description: |
-      Id of a GitHub App.
+      Id of a GitHub App. One of 'github-app-id' and 'github-app-client-id' is required.
       ref. https://github.com/marketplace?type=apps
-    required: true
+    required: false
+    default: ''
+  github-app-client-id:
+    description: |
+      Client ID of a GitHub App, which GitHub recommends over the app ID as the JWT's issuer. Used in place of
+      'github-app-id' when given. One of 'github-app-id' and 'github-app-client-id' is required.
+      ref. https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app
+    required: false
+    default: ''
   github-app-installation-id:
     description: 'Unique identifier of the installation of the GitHub App installed on an organization or individual account.'
     required: true
@@ -40,6 +48,7 @@ runs:
       shell: bash
       env:
         INPUT_GITHUB-APP-ID: ${{ inputs.github-app-id }}
+        INPUT_GITHUB-APP-CLIENT-ID: ${{ inputs.github-app-client-id }}
         INPUT_GITHUB-APP-INSTALLATION-ID: ${{ inputs.github-app-installation-id }}
         INPUT_TOKEN-REQUEST-BODY: ${{ inputs.token-request-body }}
       run: |
