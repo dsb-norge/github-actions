@@ -32,21 +32,18 @@ K5mX069IKG82CMqh3Mzptd7e7lyb9lsoGO0BAtjho3cWtha/UZ70vfaMzGuZ6JmQ
 ak6k+8+UFd93M4z0Qo74OhXB
 -----END PRIVATE KEY-----`
 
+// The inputs main() reads, set per test; an input not in it is empty, as core.getInput gives it
+const DEFAULT_INPUTS: Record<string, string> = {
+  'github-app-id': '123456',
+  'github-app-installation-id': '789012',
+  // action.yml hands the key over as the env variable INPUT_GITHUB_APP_PRIVATE_KEY, read by this name
+  'GITHUB_APP_PRIVATE_KEY': TEST_PRIVATE_KEY,
+}
+let inputs: Record<string, string> = { ...DEFAULT_INPUTS }
+
 // Mock the core functions
 const mockCore = {
-  getInput: (name: string) => {
-    if (name === 'github-app-id') {
-      return '123456'
-    }
-    if (name === 'github-app-installation-id') {
-      return '789012'
-    }
-    // action.yml hands the key over as the env variable INPUT_GITHUB_APP_PRIVATE_KEY, read by this name
-    if (name === 'GITHUB_APP_PRIVATE_KEY') {
-      return TEST_PRIVATE_KEY
-    }
-    return ''
-  },
+  getInput: (name: string) => inputs[name] ?? '',
   setOutput: (name: string, value: string) => {
     console.debug(`Setting output ${name} to ${value}`)
     output[name] = value
@@ -65,24 +62,27 @@ const failures: string[] = []
 
 setCore(mockCore)
 
-Deno.test('should fetch github-token correctly', async () => {
-  // Its assertions throw inside main(), which reports them through core.setFailed: hence the check of failures below
-  const mockFetch = (url: string, options: RequestInit) => {
-    assertEquals(url.includes('/installations/'), true)
+function reset(given: Record<string, string>) {
+  inputs = { ...given }
+  failures.length = 0
+  delete output['github-token']
+}
+
+// A fetch that checks the token request, with the JWT's issuer it expects, and answers with a token. Its assertions
+// throw inside main(), which reports them through core.setFailed: hence each test's check of failures.
+function tokenFetch(expectedIssuer: string) {
+  return (url: string, options: RequestInit) => {
+    assertEquals(url, 'https://api.github.com/app/installations/789012/access_tokens')
     assertEquals(options.method, 'POST')
-    assertEquals(
-      options.headers?.['Authorization']?.startsWith('Bearer '),
-      true,
-    )
+    const headers = options.headers as Record<string, string>
+    assertEquals(headers['Authorization'].startsWith('Bearer '), true)
 
-    const jwt = options.headers?.['Authorization']?.substring(7)
-    const b64Claims = jwt.split('.')[1]
-    const claims = JSON.parse(atob(b64Claims))
+    const jwt = headers['Authorization'].substring(7)
+    const claims = JSON.parse(atob(jwt.split('.')[1]))
+    assertEquals(claims.iss, expectedIssuer)
 
-    assertEquals(claims.iss, '123456')
-
-    assertEquals(options.headers?.['Accept'], 'application/vnd.github+json')
-    assertEquals(options.headers?.['X-GitHub-Api-Version'], '2022-11-28')
+    assertEquals(headers['Accept'], 'application/vnd.github+json')
+    assertEquals(headers['X-GitHub-Api-Version'], '2022-11-28')
 
     return Promise.resolve(
       new Response(JSON.stringify({ token: 'mock-token' }), {
@@ -91,23 +91,64 @@ Deno.test('should fetch github-token correctly', async () => {
       }),
     )
   }
+}
 
-  globalThis.fetch = mockFetch as typeof fetch
+Deno.test('should fetch github-token correctly', async () => {
+  reset(DEFAULT_INPUTS)
+  globalThis.fetch = tokenFetch('123456') as typeof fetch
 
-  failures.length = 0
   await main()
 
   assertEquals(failures, [])
   assertEquals(output['github-token'], 'mock-token')
 })
 
+Deno.test('should sign the JWT with the client ID when only the client ID is given', async () => {
+  const { 'github-app-id': _appId, ...withoutAppId } = DEFAULT_INPUTS
+  reset({ ...withoutAppId, 'github-app-client-id': 'Iv1.0123456789abcdef' })
+  globalThis.fetch = tokenFetch('Iv1.0123456789abcdef') as typeof fetch
+
+  await main()
+
+  assertEquals(failures, [])
+  assertEquals(output['github-token'], 'mock-token')
+})
+
+Deno.test('should sign the JWT with the client ID when both IDs are given', async () => {
+  reset({ ...DEFAULT_INPUTS, 'github-app-client-id': 'Iv1.0123456789abcdef' })
+  globalThis.fetch = tokenFetch('Iv1.0123456789abcdef') as typeof fetch
+
+  await main()
+
+  assertEquals(failures, [])
+  assertEquals(output['github-token'], 'mock-token')
+})
+
+Deno.test('should fail without asking GitHub when neither ID is given', async () => {
+  const { 'github-app-id': _appId, ...withoutAppId } = DEFAULT_INPUTS
+  reset(withoutAppId)
+  let fetched = false
+  globalThis.fetch = (() => {
+    fetched = true
+    return Promise.resolve(new Response('{}', { status: 200 }))
+  }) as typeof fetch
+
+  await main()
+
+  assertEquals(fetched, false)
+  assertEquals(failures.length, 1)
+  assertMatch(
+    failures[0],
+    /One of the inputs 'github-app-client-id' and 'github-app-id' is required/,
+  )
+  assertEquals(output['github-token'], undefined)
+})
+
 Deno.test('should handle errors correctly', async () => {
-  const mockFetch = () => Promise.resolve(new Response('Not Found', { status: 404 }))
+  reset(DEFAULT_INPUTS)
+  globalThis.fetch =
+    (() => Promise.resolve(new Response('Not Found', { status: 404 }))) as typeof fetch
 
-  globalThis.fetch = mockFetch as typeof fetch
-
-  failures.length = 0
-  delete output['github-token']
   // main() reports a failure through core.setFailed, it does not throw
   await main()
 

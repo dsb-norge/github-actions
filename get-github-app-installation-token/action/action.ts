@@ -3,7 +3,13 @@ import { core, importPKCS8, SignJWT } from 'common/deps.ts'
 
 export async function main() {
   try {
-    const githubAppId = core.getInput('github-app-id', { required: true })
+    // The JWT's issuer: the App's client ID when given, else its app ID. GitHub takes either.
+    const githubAppClientId = core.getInput('github-app-client-id', { required: false })
+    const githubAppId = core.getInput('github-app-id', { required: false })
+    const issuer = githubAppClientId || githubAppId
+    if (!issuer) {
+      throw new Error("One of the inputs 'github-app-client-id' and 'github-app-id' is required")
+    }
     const githubAppInstallationId = core.getInput(
       'github-app-installation-id',
       { required: true },
@@ -17,7 +23,7 @@ export async function main() {
 
     const jwt = await new SignJWT({
       iat: Math.floor(Date.now() / 1000) - 5, // 5 seconds ago
-      iss: githubAppId,
+      iss: issuer,
     })
       .setProtectedHeader({ alg: 'RS256', typ: 'JWT' })
       .setExpirationTime(Math.floor(Date.now() / 1000) + 600) // 10 minutes
