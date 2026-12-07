@@ -11,10 +11,17 @@ interface WorkflowStep {
 
 interface WorkflowJob {
   steps?: WorkflowStep[]
+  needs?: string | string[]
+  if?: string
+  uses?: string
+  secrets?: unknown
+  permissions?: Record<string, string>
+  with?: Record<string, unknown>
 }
 
 interface Workflow {
   env?: Record<string, string>
+  on: { workflow_call: { inputs: Record<string, { required?: boolean; default?: unknown }> } }
   jobs: Record<string, WorkflowJob>
 }
 
@@ -23,9 +30,11 @@ interface ActionDefinition {
 }
 
 interface CommandResult {
+  success: boolean
   output: string
   stdout: string
   stderr: string
+  ghCalls: string[]
 }
 
 const gitopsWorkflowPath = '../.github/workflows/ci-cd-gitops.yml'
@@ -42,21 +51,47 @@ function getStep(workflow: Workflow, jobName: string, stepId: string): WorkflowS
   return step
 }
 
-async function runStep(run: string, environment: Record<string, string>, missingTestApps: string[] = []): Promise<CommandResult> {
+// The fake gh answers a request for repos/<repo>/git/ref/heads/<branch> from gitRefs, keyed by <branch> as it
+// stands in the path: the value is what 'gh api --jq .ref' prints, or, when it starts with 'HTTP ', the status of a
+// failed request. A branch not in it is not found. Any other request is a directory of the new GitOps repo, but for
+// test of the apps in missingTestApps and for dev of those in missingDevApps.
+async function runStepRaw(
+  run: string,
+  environment: Record<string, string>,
+  missingTestApps: string[] = [],
+  gitRefs: Record<string, string> = {},
+  missingDevApps: string[] = [],
+): Promise<CommandResult> {
   const tempDir = await Deno.makeTempDir({ prefix: 'github-actions-workflow-test-' })
   const binDir = join(tempDir, 'bin')
   const outputFile = join(tempDir, 'github-output')
+  const ghLog = join(tempDir, 'gh-calls')
   const ghPath = join(binDir, 'gh')
   await Deno.mkdir(binDir)
   await Deno.writeTextFile(outputFile, '')
+  await Deno.writeTextFile(ghLog, '')
+  const refCases = Object.entries(gitRefs).map(([branch, answer]) => answer.startsWith('HTTP ') ? `  ${JSON.stringify(branch)}) echo "gh: failed (${answer})" >&2; exit 1 ;;` : `  ${JSON.stringify(branch)}) echo ${JSON.stringify(answer)}; exit 0 ;;`).join('\n')
   await Deno.writeTextFile(
     ghPath,
     `#!/usr/bin/env bash
 set -euo pipefail
+echo "$*" >> ${JSON.stringify(ghLog)}
 request="$2"
+if [[ "$request" == repos/*/*/git/ref/heads/* ]]; then
+  case "\${request#repos/*/*/git/ref/heads/}" in
+${refCases}
+  *) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+  esac
+fi
 app="$(cut -d/ -f6 <<< "$request")"
 for missing_app in ${missingTestApps.map((app) => `"${app}"`).join(' ')}; do
   if [[ "$app" == "$missing_app" && "$request" == */test ]]; then
+    echo "gh: Not Found (HTTP 404)" >&2
+    exit 1
+  fi
+done
+for missing_app in ${missingDevApps.map((app) => `"${app}"`).join(' ')}; do
+  if [[ "$app" == "$missing_app" && "$request" == */dev ]]; then
     echo "gh: Not Found (HTTP 404)" >&2
     exit 1
   fi
@@ -78,17 +113,28 @@ echo array
       stdout: 'piped',
       stderr: 'piped',
     }).output()
-    const stdout = new TextDecoder().decode(result.stdout)
-    const stderr = new TextDecoder().decode(result.stderr)
-    assert(result.success, `Workflow step failed.\nstdout:\n${stdout}\nstderr:\n${stderr}`)
     return {
+      success: result.success,
       output: await Deno.readTextFile(outputFile),
-      stdout,
-      stderr,
+      stdout: new TextDecoder().decode(result.stdout),
+      stderr: new TextDecoder().decode(result.stderr),
+      ghCalls: (await Deno.readTextFile(ghLog)).split('\n').filter((line) => line !== ''),
     }
   } finally {
     await Deno.remove(tempDir, { recursive: true })
   }
+}
+
+async function runStep(
+  run: string,
+  environment: Record<string, string>,
+  missingTestApps: string[] = [],
+  gitRefs: Record<string, string> = {},
+  missingDevApps: string[] = [],
+): Promise<CommandResult> {
+  const result = await runStepRaw(run, environment, missingTestApps, gitRefs, missingDevApps)
+  assert(result.success, `Workflow step failed.\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`)
+  return result
 }
 
 function getOutput(output: string, name: string): string {
@@ -97,6 +143,16 @@ function getOutput(output: string, name: string): string {
   assert(line, `Expected '${name}' in workflow output:\n${output}`)
   return line.slice(prefix.length)
 }
+
+// The route step's env from the event, as the workflow sets it: a push, and a pull request opened from a branch of
+// the calling repo, given an action.
+const PUSH_EVENT = { EVENT_NAME: 'push', EVENT_ACTION: '', HEAD_REPOSITORY: '', REPOSITORY: 'dsb-norge/some-app' }
+const prEvent = (action = 'synchronize') => ({
+  EVENT_NAME: 'pull_request',
+  EVENT_ACTION: action,
+  HEAD_REPOSITORY: 'dsb-norge/some-app',
+  REPOSITORY: 'dsb-norge/some-app',
+})
 
 Deno.test('ci-cd-gitops workflow sets its own static environments default', async () => {
   const gitopsWorkflow = await readWorkflow(gitopsWorkflowPath)
@@ -125,7 +181,8 @@ Deno.test('ci-cd-gitops routing skips only defaulted test without a new-repo dir
     routeStep.run,
     {
       PR_ENVIRONMENTS: '',
-      EVENT_NAME: 'push',
+      ...PUSH_EVENT,
+      HEAD_REF: '',
       GITOPS_REPOSITORY: 'dsb-norge/azure-kubernetes-ikt-app-platform-apps-config',
       APP_VARS_MATRIX: JSON.stringify({
         include: [
@@ -164,7 +221,8 @@ Deno.test('ci-cd-gitops routing does not warn for pull requests', async () => {
     routeStep.run,
     {
       PR_ENVIRONMENTS: '',
-      EVENT_NAME: 'pull_request',
+      ...prEvent(),
+      HEAD_REF: 'feature/pr-app',
       GITOPS_REPOSITORY: 'dsb-norge/azure-kubernetes-ikt-app-platform-apps-config',
       APP_VARS_MATRIX: JSON.stringify({
         include: [{ 'app-vars': { 'application-name': 'pr-app' } }],
@@ -186,7 +244,8 @@ Deno.test('ci-cd-gitops bumps defaulted test when its new-repo directory exists'
 
   const routeResult = await runStep(routeStep.run, {
     PR_ENVIRONMENTS: '',
-    EVENT_NAME: 'push',
+    ...PUSH_EVENT,
+    HEAD_REF: '',
     GITOPS_REPOSITORY: 'dsb-norge/azure-kubernetes-ikt-app-platform-apps-config',
     APP_VARS_MATRIX: JSON.stringify({
       include: [{ 'app-vars': { 'application-name': 'new-test-app' } }],
@@ -314,4 +373,234 @@ Deno.test('ci-cd-gitops takes every CI/CD App token by the client ID', async () 
   }
   assert(!text.includes('ORG_CICD_APP_ID'), 'ci-cd-gitops.yml still names ORG_CICD_APP_ID')
   assertStringIncludes(text, '#   - vars.ORG_CICD_APP_CLIENT_ID ')
+})
+
+const GITOPS_REPOSITORY = 'dsb-norge/azure-kubernetes-ikt-app-platform-apps-config'
+// dev-app and helm-app: dev in the new repo; skip-app: too, but with 'pr-deploy-skip: true'.
+const DEV_PR_MATRIX = JSON.stringify({
+  include: [
+    { 'app-vars': { 'application-name': 'dev-app' } },
+    { 'app-vars': { 'application-name': 'skip-app', 'pr-deploy-skip': true } },
+    { 'app-vars': { 'application-name': 'helm-app', 'pr-deploy-additional-helm-values': 'a: b' } },
+  ],
+})
+
+async function routeStepRun(): Promise<string> {
+  const workflow = await readWorkflow(gitopsWorkflowPath)
+  const run = getStep(workflow, 'create-matrix', 'route').run
+  assert(run)
+  return run
+}
+
+Deno.test('ci-cd-gitops lists the apps whose PR environments run in dev, and their config branch', async () => {
+  const result = await runStep(
+    await routeStepRun(),
+    { PR_ENVIRONMENTS: '', ...prEvent(), HEAD_REF: 'feature/a#1%', GITOPS_REPOSITORY, APP_VARS_MATRIX: DEV_PR_MATRIX },
+    [],
+    { 'feature%2Fa%231%25': 'refs/heads/feature/a#1%' },
+  )
+
+  assertEquals(JSON.parse(getOutput(result.output, 'pr-environment-dev-apps')), [{ app: 'dev-app' }, { app: 'helm-app' }])
+  assertEquals(getOutput(result.output, 'pr-environment-dev-config-ref'), 'feature/a#1%')
+  assertEquals(result.ghCalls.filter((call) => call.includes('/git/ref/')), [
+    `api repos/${GITOPS_REPOSITORY}/git/ref/heads/feature%2Fa%231%25 --jq .ref`,
+  ])
+  assertStringIncludes(result.stdout, 'PR environments in dev, through pr-environment.yml: dev-app, helm-app')
+  assertStringIncludes(result.stdout, "'pr-deploy-additional-helm-values' of helm-app")
+  assertStringIncludes(result.stdout, "read their config from the branch 'feature/a#1%'")
+})
+
+Deno.test('ci-cd-gitops leaves the config ref empty when the new repo has no branch of the pull request', async () => {
+  const result = await runStep(
+    await routeStepRun(),
+    { PR_ENVIRONMENTS: '', ...prEvent(), HEAD_REF: 'feature/none', GITOPS_REPOSITORY, APP_VARS_MATRIX: DEV_PR_MATRIX },
+  )
+
+  assertEquals(JSON.parse(getOutput(result.output, 'pr-environment-dev-apps')), [{ app: 'dev-app' }, { app: 'helm-app' }])
+  assertEquals(getOutput(result.output, 'pr-environment-dev-config-ref'), '')
+  assertStringIncludes(result.stdout, "has no branch 'feature/none'")
+})
+
+Deno.test('ci-cd-gitops fails the run on any other answer about the config branch', async () => {
+  for (const answer of ['HTTP 500', 'refs/heads/feature/other']) {
+    const result = await runStepRaw(
+      await routeStepRun(),
+      { PR_ENVIRONMENTS: '', ...prEvent(), HEAD_REF: 'feature/x', GITOPS_REPOSITORY, APP_VARS_MATRIX: DEV_PR_MATRIX },
+      [],
+      { 'feature%2Fx': answer },
+    )
+    assert(!result.success, `Expected the step to fail on '${answer}'`)
+    assert(!result.output.includes('pr-environment-dev-apps='), 'No PR environment apps are output when the step fails')
+    assertStringIncludes(result.stdout, '::error::')
+  }
+})
+
+Deno.test('ci-cd-gitops lists no PR environment in dev, and asks for no branch, outside pull requests or without apps', async () => {
+  const push = await runStep(
+    await routeStepRun(),
+    { PR_ENVIRONMENTS: '', ...PUSH_EVENT, HEAD_REF: '', GITOPS_REPOSITORY, APP_VARS_MATRIX: DEV_PR_MATRIX },
+  )
+  assertEquals(getOutput(push.output, 'pr-environment-dev-apps'), '[]')
+  assertEquals(getOutput(push.output, 'pr-environment-dev-config-ref'), '')
+  assertEquals(push.ghCalls.filter((call) => call.includes('/git/ref/')), [])
+
+  const onlySkipped = await runStep(
+    await routeStepRun(),
+    {
+      PR_ENVIRONMENTS: '',
+      ...prEvent(),
+      HEAD_REF: 'feature/x',
+      GITOPS_REPOSITORY,
+      APP_VARS_MATRIX: JSON.stringify({ include: [{ 'app-vars': { 'application-name': 'skip-app', 'pr-deploy-skip': true } }] }),
+    },
+  )
+  assertEquals(getOutput(onlySkipped.output, 'pr-environment-dev-apps'), '[]')
+  assertEquals(onlySkipped.ghCalls.filter((call) => call.includes('/git/ref/')), [])
+})
+
+Deno.test('ci-cd-gitops lists the PR environments in dev on close, and looks up no config branch', async () => {
+  const result = await runStep(
+    await routeStepRun(),
+    { PR_ENVIRONMENTS: '', ...prEvent('closed'), HEAD_REF: 'feature/x', GITOPS_REPOSITORY, APP_VARS_MATRIX: DEV_PR_MATRIX },
+    [],
+    // An answer that would fail the run, were the branch asked for
+    { 'feature%2Fx': 'HTTP 500' },
+  )
+  assertEquals(JSON.parse(getOutput(result.output, 'pr-environment-dev-apps')), [{ app: 'dev-app' }, { app: 'helm-app' }])
+  assertEquals(getOutput(result.output, 'pr-environment-dev-config-ref'), '')
+  assertEquals(result.ghCalls.filter((call) => call.includes('/git/ref/')), [])
+  assertStringIncludes(result.stdout, 'The pull request is closed')
+})
+
+Deno.test("ci-cd-gitops reads a fork's PR environments' config from the default branch, looking up no branch", async () => {
+  for (const headRepository of ['someone/some-app', '']) {
+    const result = await runStep(
+      await routeStepRun(),
+      {
+        PR_ENVIRONMENTS: '',
+        ...prEvent(),
+        HEAD_REPOSITORY: headRepository,
+        HEAD_REF: 'feature/x',
+        GITOPS_REPOSITORY,
+        APP_VARS_MATRIX: DEV_PR_MATRIX,
+      },
+      [],
+      { 'feature%2Fx': 'refs/heads/feature/x' },
+    )
+    assertEquals(JSON.parse(getOutput(result.output, 'pr-environment-dev-apps')), [{ app: 'dev-app' }, { app: 'helm-app' }])
+    assertEquals(getOutput(result.output, 'pr-environment-dev-config-ref'), '')
+    assertEquals(result.ghCalls.filter((call) => call.includes('/git/ref/')), [])
+    assertStringIncludes(result.stdout, "The pull request's branch is in another repository")
+  }
+})
+
+Deno.test("ci-cd-gitops logs an app's config branch setting as ignored by its PR environment in dev", async () => {
+  const result = await runStep(
+    await routeStepRun(),
+    {
+      PR_ENVIRONMENTS: '',
+      ...prEvent(),
+      HEAD_REF: 'feature/x',
+      GITOPS_REPOSITORY,
+      APP_VARS_MATRIX: JSON.stringify({
+        include: [
+          { 'app-vars': { 'application-name': 'branch-app', 'pr-deploy-app-config-branch': 'my-config' } },
+          { 'app-vars': { 'application-name': 'plain-app' } },
+        ],
+      }),
+    },
+  )
+  assertStringIncludes(result.stdout, "'pr-deploy-app-config-branch' of branch-app\n")
+  assert(!result.stdout.includes('pr-deploy-additional-helm-values'))
+})
+
+Deno.test('ci-cd-gitops lists no PR environment in dev for an app whose dev lives in the old repo', async () => {
+  const result = await runStep(
+    await routeStepRun(),
+    {
+      PR_ENVIRONMENTS: '',
+      ...prEvent(),
+      HEAD_REF: 'feature/x',
+      GITOPS_REPOSITORY,
+      APP_VARS_MATRIX: JSON.stringify({ include: [{ 'app-vars': { 'application-name': 'old-app' } }] }),
+    },
+    [],
+    {},
+    ['old-app'],
+  )
+  assertEquals(JSON.parse(getOutput(result.output, 'route'))['old-app'], { dev: 'old', test: 'new', prod: 'new' })
+  assertEquals(getOutput(result.output, 'pr-environment-dev-apps'), '[]')
+  assertEquals(result.ghCalls.filter((call) => call.includes('/git/ref/')), [])
+})
+
+Deno.test('ci-cd-gitops fails a run that still passes pr-environments', async () => {
+  for (const value of ['test', 'dev']) {
+    const result = await runStepRaw(
+      await routeStepRun(),
+      { PR_ENVIRONMENTS: value, ...prEvent(), HEAD_REF: 'feature/x', GITOPS_REPOSITORY, APP_VARS_MATRIX: DEV_PR_MATRIX },
+    )
+    assert(!result.success)
+    assertStringIncludes(result.stdout, 'test has no PR environments any more')
+    assertEquals(result.ghCalls, [])
+  }
+  const workflow = await readWorkflow(gitopsWorkflowPath)
+  const input = workflow.on.workflow_call.inputs['pr-environments']
+  assert(input, "The input 'pr-environments' stays declared, so a caller passing it isn't refused when its run starts")
+  assertEquals(input.required, false)
+})
+
+Deno.test('ci-cd-gitops cuts the PR images to the apps whose PR environments run in dev', async () => {
+  const workflow = await readWorkflow(gitopsWorkflowPath)
+  const run = getStep(workflow, 'pr-images', 'pr-images').run
+  assert(run)
+  const image = (app: string) => ({
+    'application-name': app,
+    'has-changes': true,
+    'application-type': 'spring-boot',
+    'application-image-id': `acr.example/repo/${app}-pr-7`,
+    'application-version': 'pr-7-1',
+  })
+  const result = await runStep(run, {
+    JSON_ARRAY: JSON.stringify([image('dev-app'), image('old-app')]),
+    PR_ENVIRONMENT_APPS: JSON.stringify([{ app: 'dev-app' }]),
+  })
+  assertEquals(Object.keys(JSON.parse(getOutput(result.output, 'json'))), ['dev-app', 'old-app'])
+  assertEquals(JSON.parse(getOutput(result.output, 'pr-environment-json')), {
+    'dev-app': { image: 'acr.example/repo/dev-app-pr-7', tag: 'pr-7-1' },
+  })
+})
+
+Deno.test('ci-cd-gitops calls pr-environment.yml for dev, and for test no more', async () => {
+  const workflow = await readWorkflow(gitopsWorkflowPath)
+  assertEquals(workflow.jobs['pr-environment-test'], undefined)
+  const job = workflow.jobs['pr-environment-dev']
+  assert(job, "Expected the job 'pr-environment-dev'")
+  assertEquals(job.uses, 'dsb-infra/entra-id-terraform-ikt-app-platform-app-registrations/.github/workflows/pr-environment.yml@release')
+  assertEquals(job.needs, ['create-matrix', 'pr-images'])
+  assertEquals(job.secrets, 'inherit')
+  assertEquals(job.permissions, { 'id-token': 'write', contents: 'read', 'pull-requests': 'write' })
+  assertEquals(job.with, {
+    apps: '${{ needs.create-matrix.outputs.pr-environment-dev-apps }}',
+    images: '${{ needs.pr-images.outputs.pr-environment-json }}',
+    'pr-number': '${{ github.event.pull_request.number }}',
+    'config-ref': '${{ needs.create-matrix.outputs.pr-environment-dev-config-ref }}',
+  })
+  // The whole condition, term by term: any term added, dropped or changed fails here. The bots are the pull request's
+  // author, not the actor, so a person closing or pushing to a bot's pull request starts no PR environment either.
+  assert(job.if)
+  assertEquals(job.if.trim().split(/\s*&&\s*/), [
+    '! cancelled()',
+    "github.event_name == 'pull_request'",
+    `contains(fromJSON('["opened", "synchronize", "reopened", "closed"]'), github.event.action)`,
+    "github.event.pull_request.user.login != 'dependabot[bot]'",
+    "github.event.pull_request.user.login != 'renovate[bot]'",
+    "needs.create-matrix.result == 'success'",
+    "needs.create-matrix.outputs.pr-environment-dev-apps != '[]'",
+    "(github.event.action == 'closed' || needs.pr-images.result == 'success')",
+  ])
+
+  const conclusion = workflow.jobs['ci-cd-conclusion'].needs
+  assert(Array.isArray(conclusion))
+  assert(conclusion.includes('pr-environment-dev'))
+  assert(!conclusion.includes('pr-environment-test'))
 })

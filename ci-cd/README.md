@@ -205,7 +205,7 @@ jobs:
 
 ### ci-cd-gitops.yml: for app repos moving to the new GitOps repo
 
-`.github/workflows/ci-cd-gitops.yml` is `ci-cd-default.yml` for app repos whose envs move to a new GitOps repo, `dsb-norge/azure-kubernetes-ikt-app-platform-apps-config`, laid out `apps/<app>/<env>/`. It takes the same inputs, plus `pr-environments`, and preserves the old repo's behavior for explicit static environment lists while using `dev, test` instead of `dev` when that list is omitted or whitespace-only. `ci-cd-default.yml` is not changed by it, and its callers depend on nothing new.
+`.github/workflows/ci-cd-gitops.yml` is `ci-cd-default.yml` for app repos whose envs move to a new GitOps repo, `dsb-norge/azure-kubernetes-ikt-app-platform-apps-config`, laid out `apps/<app>/<env>/`. It takes the same inputs, plus `pr-environments`, which is retired, and preserves the old repo's behavior for explicit static environment lists while using `dev, test` instead of `dev` when that list is omitted or whitespace-only. `ci-cd-default.yml` is not changed by it, and its callers depend on nothing new.
 
 ```yaml
 jobs:
@@ -238,15 +238,18 @@ jobs:
   - The job runs with `permissions: {}`: it takes none of the caller's `GITHUB_TOKEN` permissions, using only the App's token.
   - **A green run doesn't mean the env is deployed.** The job succeeds once the pull request is open and set to merge itself. It merges only when the new repo's checks pass, and it may wait on them, or stay open when auto-merge is refused (the job then warns). Argo CD deploys the version once the pull request has merged.
   - **A failure in the old repo's deploy skips every bump of that run.** The job needs `deploy-to-static`, so when that job fails, no env in the new repo is bumped by that run either.
-- **PR environments.** By default, as before: the PR environment in dev, while dev lives in the old repo. Once dev has moved, dev's PR environments run through `pr-environment.yml` too, in a job added then.
-- **`pr-environments: test`, opted into per repo for now.** An app whose test env lives in the new repo, without `pr-deploy-skip: true`, gets its PR environment in test instead of dev. It runs through the reusable workflow `pr-environment.yml` in `dsb-infra/entra-id-terraform-ikt-app-platform-app-registrations`, at its `release` branch, the reconciler's released code.
-  - The app's PR image is built as before.
-  - Its `pr-deploy-additional-helm-values` is ignored, since the PR environment is derived from the app's config in the new repo; the run logs which apps that applies to.
-  - The job `pr-environment-test` runs after `pr-images`, on `opened`, `synchronize`, `reopened` and `closed`. It passes `apps` (those apps, by name), `images` (`pr-images`, cut down to them) and `pr-number`, and on `closed` it tears the PR environment down.
-  - Bots' pull requests get none. The job's result counts in `ci-cd-conclusion`.
-  - Only `test` is accepted; another value fails the run.
+- **PR environments.** Each app without `pr-deploy-skip: true` gets its PR environment in dev, the way that matches where its dev lives (`route`):
+  - Dev in the old repo: as `ci-cd-default.yml` deploys it.
+  - Dev in the new repo: through the reusable workflow `pr-environment.yml` in `dsb-infra/entra-id-terraform-ikt-app-platform-app-registrations`, at its `release` branch, the reconciler's released code, in the job `pr-environment-dev`.
+    - The app's PR image is built as before.
+    - Its `pr-deploy-additional-helm-values` and `pr-deploy-app-config-branch` are ignored, since the PR environment is derived from the app's config in the new repo; the run logs which apps that applies to.
+    - When the new repo has a branch named as the pull request's head branch, the PR environment reads its config from that branch, else from the new repo's default branch; the run logs which. Any answer from GitHub other than the branch or "not found" fails the run. The branch is not looked up for a pull request from a fork, which always reads the default branch, nor on close, since a teardown reads no config.
+    - The job runs after `pr-images`, on `opened`, `synchronize`, `reopened` and `closed`. It passes `apps` (those apps, by name), `images` (`pr-images`, cut down to them), `pr-number` and `config-ref` (the config branch, or empty), and on `closed` it tears the PR environment down.
+    - Pull requests opened by `dependabot[bot]` or `renovate[bot]` get none, whoever pushes to or closes them. The job's result counts in `ci-cd-conclusion`.
+    - On close, the job tears down only the apps it lists then. An app that left the list while the pull request was open, by gaining `pr-deploy-skip: true` or leaving `apps`, keeps its PR environment until the new repo's nightly sweep, which removes the PR environments of closed pull requests by what each one records.
+- **`pr-environments` is retired.** It took `test`, for PR environments in test, which has none any more. Any non-empty value fails the run with "test has no PR environments any more": leave the input out. It stays declared, so a caller still passing it gets that message rather than a run GitHub refuses when it starts.
 - **The caller** must be a private repository of the enterprise, grant `id-token: write`, `contents: read` and `pull-requests: write` (`write-all` covers them), and pass `secrets: inherit`.
-  - GitHub reads every called workflow, and checks its access and permissions, when a run starts and before any job's `if`. So this holds for every caller of `ci-cd-gitops.yml`, with or without `pr-environments`.
+  - GitHub reads every called workflow, and checks its access and permissions, when a run starts and before any job's `if`. So this holds for every caller of `ci-cd-gitops.yml`, whether or not any of its apps has a PR environment through `pr-environment.yml`.
   - That is why `pr-environment.yml` is called from this file and not from `ci-cd-default.yml`.
   - The same private repo's action `bump` is fetched only when a job uses it, with the same access.
 - **The org's CI/CD App** signs in by its client ID: every token in this workflow comes from `vars.ORG_CICD_APP_CLIENT_ID`, with `vars.ORG_CICD_APP_INSTALLATION_ID` and `secrets.ORG_CICD_APP_PRIVATE_KEY`, through `get-github-app-installation-token`'s `github-app-client-id`. `ci-cd-default.yml` keeps the app ID, `vars.ORG_CICD_APP_ID`.
