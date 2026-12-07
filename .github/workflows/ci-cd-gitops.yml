@@ -11,16 +11,15 @@ name: "DSB Build, push and deploy (GitOps)"
 # and then prod have moved, the old paths are taken out of this file, and it ends as the new repo's workflow
 # alone. See ci-cd/README.md, "ci-cd-gitops.yml".
 #
-# The job pr-environment-test calls the reusable workflow
+# The job pr-environment-dev calls the reusable workflow
 # dsb-infra/entra-id-terraform-ikt-app-platform-app-registrations/.github/workflows/pr-environment.yml@release,
-# the reconciler's released channel: its main is for the GitOps repo's own runs, and its PR-environment
-# credentials trust main from the GitOps repo alone once every app repo calls release.
+# the reconciler's released channel, which serves dev: its main is for the GitOps repo's own runs in test, and the
+# identities of dev's PR environments trust release alone. Test has no PR environments of app repos.
 # That repo is private, and GitHub lets only private repos of the enterprise call it. GitHub reads every
 # called workflow and checks its access and permissions when a run starts, before any job's 'if', so
-# every caller of this workflow, with or without 'pr-environments', must be a private repo of the
-# enterprise and grant 'id-token: write', 'contents: read' and 'pull-requests: write', and pass
-# 'secrets: inherit'. The job bump-new-gitops-repo uses that repo's action 'bump' with the same access: at main
-# for test, at release for every other env.
+# every caller of this workflow must be a private repo of the enterprise and grant 'id-token: write',
+# 'contents: read' and 'pull-requests: write', and pass 'secrets: inherit'. The job bump-new-gitops-repo uses that
+# repo's action 'bump' with the same access: at main for test, at release for every other env.
 #
 # A requirement for this workflow to run is that the following 'permissions' are granted by the calling workflow:
 #   permissions:
@@ -84,13 +83,9 @@ on:
         required: false
         default: ""
         description: |
-          An env whose PR environments run through 'pr-environment.yml' (called below), as a plain
-          string: only 'test', opted into per repo for now. Empty, the default, gives each app its PR
-          environment in dev, as ci-cd-default.yml does, while dev lives in the old GitOps repo. With
-          'test', an app whose test env lives in the new GitOps repo and that has no
-          'pr-deploy-skip: true' gets its PR environment in test instead, and none in dev; its
-          'pr-deploy-additional-helm-values' is ignored, since 'pr-environment.yml' derives the PR
-          environment from the app's config in the new repo. See ci-cd/README.md, "ci-cd-gitops.yml".
+          Retired: leave it out. It took 'test', for PR environments in test, which has none any
+          more. Any non-empty value fails the run. It stays declared so that a caller still passing
+          it fails with that message, not when its run starts. See ci-cd/README.md, "ci-cd-gitops.yml".
       # below are repo-specific settings, not app specific and thus does not belong in 'apps'
       # for explanation of maven artifact pruning configuration see inputs of 'ci-cd/prune-maven-artifacts-in-repo/action.yml'
       # sane defaults are defined but can be overridden pr. repo
@@ -150,7 +145,8 @@ jobs:
       codeql-app-vars-matrix: ${{ steps.codeql-matrix.outputs.app-vars }}
       codeql-has-apps: ${{ steps.codeql-matrix.outputs.has-apps }}
       route: ${{ steps.route.outputs.route }}
-      pr-environment-apps: ${{ steps.route.outputs.pr-environment-apps }}
+      pr-environment-dev-apps: ${{ steps.route.outputs.pr-environment-dev-apps }}
+      pr-environment-dev-config-ref: ${{ steps.route.outputs.pr-environment-dev-config-ref }}
     steps:
       - name: Notify Internal Status (ci-cd-started)
         uses: dsb-norge/github-actions/ci-cd/notify-internal-status@v4
@@ -198,23 +194,28 @@ jobs:
         # has moved, else 'old'. Every job below that writes to a GitOps repo or deploys a PR environment
         # takes the branch for its env from 'route'. Any answer from GitHub other than the directory or
         # "not found" fails the run, rather than quietly writing to the wrong repo.
-        # 'pr-environment-apps': with 'pr-environments: test', on a pull request, the apps routed 'new' in
-        # test and without 'pr-deploy-skip: true', for the job pr-environment-test. Always set, '[]' for none.
+        # 'pr-environment-dev-apps': on a pull request, the apps routed 'new' in dev and without
+        # 'pr-deploy-skip: true', for the job pr-environment-dev. Always set, '[]' for none.
+        # 'pr-environment-dev-config-ref': when there are such apps, the pull request is not closed, its head branch is
+        # in the calling repo (not a fork's) and the new repo has a branch of that name, that name, for the PR
+        # environment's config; else empty, its default branch. A teardown reads no config, so on close nothing is
+        # looked up that could fail the run.
         env:
           PR_ENVIRONMENTS: ${{ inputs.pr-environments }}
           EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          REPOSITORY: ${{ github.repository }}
           APP_VARS_MATRIX: ${{ steps.create-matrix.outputs.app-vars }}
           GITOPS_REPOSITORY: dsb-norge/azure-kubernetes-ikt-app-platform-apps-config
           GH_TOKEN: ${{ steps.gitops-auth.outputs.github-token }}
         run: |
           # Route: which GitOps repo each app's envs live in
-          case "${PR_ENVIRONMENTS}" in
-            "" | test) ;;
-            *)
-              echo "::error::pr-environments: '${PR_ENVIRONMENTS}' has no PR environments through pr-environment.yml; only 'test', or empty for none"
-              exit 1
-              ;;
-          esac
+          if [[ -n "${PR_ENVIRONMENTS}" ]]; then
+            echo "::error::pr-environments: '${PR_ENVIRONMENTS//[[:cntrl:]]/ }': test has no PR environments any more; remove the input 'pr-environments'"
+            exit 1
+          fi
           ROUTE='{}'
           mapfile -t APPS < <(jq -r '.include[]["app-vars"]."application-name"' <<< "${APP_VARS_MATRIX}")
           for APP in "${APPS[@]}"; do
@@ -259,19 +260,51 @@ jobs:
           echo "route=${ROUTE}" >> "${GITHUB_OUTPUT}"
 
           PR_APPS='[]'
-          if [[ "${PR_ENVIRONMENTS}" == "test" && "${EVENT_NAME}" == "pull_request" ]]; then
+          CONFIG_REF=''
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
             PR_APPS="$(jq -c --argjson route "${ROUTE}" '[.include[]["app-vars"]
-              | select(."pr-deploy-skip" != true and $route[."application-name"].test == "new")
+              | select(."pr-deploy-skip" != true and $route[."application-name"].dev == "new")
               | {app: ."application-name"}]' <<< "${APP_VARS_MATRIX}")"
-            IGNORED="$(jq -r --argjson apps "${PR_APPS}" '[.include[]["app-vars"]
-              | select((."application-name" | IN($apps[].app)) and ."pr-deploy-additional-helm-values" != null)
-              | ."application-name"] | join(", ")' <<< "${APP_VARS_MATRIX}")"
-            echo "PR environments in test, through pr-environment.yml, and none in dev: $(jq -r 'map(.app) | join(", ")' <<< "${PR_APPS}")"
-            if [[ -n "${IGNORED}" ]]; then
-              echo "Ignored, a PR environment in test takes its config from ${GITOPS_REPOSITORY}: 'pr-deploy-additional-helm-values' of ${IGNORED}"
+          fi
+          if [[ "${PR_APPS}" != '[]' ]]; then
+            echo "PR environments in dev, through pr-environment.yml: $(jq -r 'map(.app) | join(", ")' <<< "${PR_APPS}")"
+            for KEY in pr-deploy-additional-helm-values pr-deploy-app-config-branch; do
+              IGNORED="$(jq -r --argjson apps "${PR_APPS}" --arg key "${KEY}" '[.include[]["app-vars"]
+                | select((."application-name" | IN($apps[].app)) and .[$key] != null)
+                | ."application-name"] | join(", ")' <<< "${APP_VARS_MATRIX}")"
+              if [[ -n "${IGNORED}" ]]; then
+                echo "Ignored, a PR environment in dev takes its config from ${GITOPS_REPOSITORY}: '${KEY}' of ${IGNORED}"
+              fi
+            done
+          fi
+          if [[ "${PR_APPS}" != '[]' && "${EVENT_ACTION}" == "closed" ]]; then
+            echo "The pull request is closed: its PR environments in dev are torn down, which reads no config branch"
+          elif [[ "${PR_APPS}" != '[]' && "${HEAD_REPOSITORY}" != "${REPOSITORY}" ]]; then
+            echo "The pull request's branch is in another repository: the PR environments in dev read their config from the default branch of ${GITOPS_REPOSITORY}"
+          elif [[ "${PR_APPS}" != '[]' ]]; then
+            # The config branch: a branch of the new repo named as the pull request's head branch. A branch name may
+            # hold '/', '#' or '%', so it goes into the path URL-encoded. The exact ref is asked for, and the answer
+            # must name it.
+            BRANCH_IN_PATH="$(jq -rn --arg b "${HEAD_REF}" '$b|@uri')"
+            if REF="$(gh api "repos/${GITOPS_REPOSITORY}/git/ref/heads/${BRANCH_IN_PATH}" --jq '.ref' 2> "${RUNNER_TEMP}/gh-api-error.txt")"; then
+              if [[ "${REF}" != "refs/heads/${HEAD_REF}" ]]; then
+                echo "::error::Asked ${GITOPS_REPOSITORY} for the branch '${HEAD_REF//[[:cntrl:]]/ }' and got '${REF//[[:cntrl:]]/ }'"
+                exit 1
+              fi
+              CONFIG_REF="${HEAD_REF}"
+              echo "The PR environments in dev read their config from the branch '${CONFIG_REF}' of ${GITOPS_REPOSITORY}"
+            elif grep -q 'HTTP 404' "${RUNNER_TEMP}/gh-api-error.txt"; then
+              echo "${GITOPS_REPOSITORY} has no branch '${HEAD_REF//[[:cntrl:]]/ }': the PR environments in dev read their config from its default branch"
+            else
+              cat "${RUNNER_TEMP}/gh-api-error.txt"
+              echo "::error::Could not read the branch '${HEAD_REF//[[:cntrl:]]/ }' of ${GITOPS_REPOSITORY}"
+              exit 1
             fi
           fi
-          echo "pr-environment-apps=${PR_APPS}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "pr-environment-dev-apps=${PR_APPS}"
+            echo "pr-environment-dev-config-ref=${CONFIG_REF}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: "🎰 Generate: 🔎 CodeQL build matrix"
         id: codeql-matrix
@@ -639,10 +672,8 @@ jobs:
           && github.actor != 'renovate[bot]'
           && matrix.app-vars['pr-deploy-skip'] != true
           && fromJSON(needs.create-matrix.outputs.route)[matrix.app-vars.application-name].dev == 'old'
-          && ! contains(fromJSON(needs.create-matrix.outputs.pr-environment-apps).*.app, matrix.app-vars.application-name)
         # The PR environment in dev as ci-cd-default.yml deploys it, only while the app's dev lives in the old
-        # GitOps repo ('route'), and not for an app whose PR environment runs in test through pr-environment.yml.
-        # Once dev has moved, dev's PR environments run through pr-environment.yml too, in a job added then.
+        # GitOps repo ('route'). Once it has moved, the job pr-environment-dev deploys it through pr-environment.yml.
         uses: dsb-norge/github-actions/ci-cd/deploy-to-ephemeral@v4
         with:
           dsb-build-envs: ${{ steps.build-env.outputs.json }}
@@ -1059,7 +1090,7 @@ jobs:
         # 'pr-image-build' is set (normalized to a boolean by create-build-envs).
         env:
           JSON_ARRAY: ${{ steps.read-build-envs.outputs.json-array }}
-          PR_ENVIRONMENT_APPS: ${{ needs.create-matrix.outputs.pr-environment-apps }}
+          PR_ENVIRONMENT_APPS: ${{ needs.create-matrix.outputs.pr-environment-dev-apps }}
         run: |
           # List the images pushed for the pull request
           JSON="$(jq -c '
@@ -1076,12 +1107,15 @@ jobs:
           PR_ENVIRONMENT_JSON="$(jq -c --argjson apps "${PR_ENVIRONMENT_APPS:-[]}" 'with_entries(select(.key | IN($apps[].app)))' <<< "${JSON}")"
           echo "pr-environment-json=${PR_ENVIRONMENT_JSON}" >> "${GITHUB_OUTPUT}"
 
-  pr-environment-test:
-    name: PR environment in test
-    # 'pr-environments: test': the pull request's environment in test for the apps routed there (create-matrix),
-    # by pr-environment.yml. It deploys after pr-images, with the pull request's images; on
-    # close it tears down, as it reads the event itself. It names its own env, identities and runner, and is
-    # called at main, the only ref its identities trust. Bots' pull requests get none.
+  pr-environment-dev:
+    name: PR environment in dev
+    # The pull request's environment in dev for the apps whose dev lives in the new GitOps repo (create-matrix,
+    # 'route'), by pr-environment.yml, with the config branch create-matrix found, if any. It deploys after pr-images,
+    # with the pull request's images; on close it tears down, as it reads the event itself. It names its own env,
+    # identities and runner, and is called at release, the only ref dev's identities trust. Pull requests opened by
+    # the two bots get none, whoever pushes to or closes them. An app that leaves the list while its pull request is
+    # open (it gains 'pr-deploy-skip: true', or leaves 'apps') is not torn down here on close: the new GitOps repo's
+    # nightly sweep removes the PR environments of closed pull requests by what each one records.
     # This job's 'uses', 'with', 'secrets' and 'permissions' are a contract with pr-environment.yml: the reconciler
     # repo's CI holds this call to that file at every released major tag (vN) of this repo, and fails when a
     # release breaks it; at main and in open pull requests here it only warns. GitHub refuses a broken call when a
@@ -1090,12 +1124,11 @@ jobs:
     needs: [create-matrix, pr-images]
     if: >-
       ! cancelled()
-      && inputs.pr-environments == 'test'
       && github.event_name == 'pull_request'
       && contains(fromJSON('["opened", "synchronize", "reopened", "closed"]'), github.event.action)
-      && github.actor != 'dependabot[bot]' && github.actor != 'renovate[bot]'
+      && github.event.pull_request.user.login != 'dependabot[bot]' && github.event.pull_request.user.login != 'renovate[bot]'
       && needs.create-matrix.result == 'success'
-      && needs.create-matrix.outputs.pr-environment-apps != '[]'
+      && needs.create-matrix.outputs.pr-environment-dev-apps != '[]'
       && (github.event.action == 'closed' || needs.pr-images.result == 'success')
     uses: dsb-infra/entra-id-terraform-ikt-app-platform-app-registrations/.github/workflows/pr-environment.yml@release
     secrets: inherit # the org's CI/CD App reads the GitOps repo
@@ -1104,9 +1137,10 @@ jobs:
       contents: read
       pull-requests: write
     with:
-      apps: ${{ needs.create-matrix.outputs.pr-environment-apps }}
+      apps: ${{ needs.create-matrix.outputs.pr-environment-dev-apps }}
       images: ${{ needs.pr-images.outputs.pr-environment-json }}
       pr-number: ${{ github.event.pull_request.number }}
+      config-ref: ${{ needs.create-matrix.outputs.pr-environment-dev-config-ref }}
 
   prune-maven-artifacts:
     name: Prune maven artifacts
@@ -1136,7 +1170,7 @@ jobs:
     if: always()
     name: ci-cd-conclusion
     needs:
-      [create-matrix, build-deploy, deploy-to-static, bump-new-gitops-repo, pr-images, pr-environment-test, prune-maven-artifacts]
+      [create-matrix, build-deploy, deploy-to-static, bump-new-gitops-repo, pr-images, pr-environment-dev, prune-maven-artifacts]
     runs-on: ubuntu-latest
     defaults:
       run:
