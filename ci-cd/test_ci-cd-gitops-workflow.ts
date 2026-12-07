@@ -604,3 +604,15 @@ Deno.test('ci-cd-gitops calls pr-environment.yml for dev, and for test no more',
   assert(conclusion.includes('pr-environment-dev'))
   assert(!conclusion.includes('pr-environment-test'))
 })
+
+Deno.test('ci-cd-gitops deploys and tears down the old PR environment only while dev lives in the old repo', async () => {
+  const workflow = await readWorkflow(gitopsWorkflowPath)
+  const route = "fromJSON(needs.create-matrix.outputs.route)[matrix.app-vars.application-name].dev == 'old'"
+  for (const stepId of ['ephemeral-deploy', 'ephemeral-teardown']) {
+    const step = getStep(workflow, 'build-deploy', stepId) as WorkflowStep & { if?: string }
+    assert(step.if, `Expected a condition on '${stepId}'`)
+    assertStringIncludes(step.if, route)
+  }
+  const teardown = getStep(workflow, 'build-deploy', 'ephemeral-teardown') as WorkflowStep & { if?: string }
+  assertStringIncludes(teardown.if ?? '', "github.event.action == 'closed'")
+})
