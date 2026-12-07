@@ -1,4 +1,4 @@
-import { assertEquals, fail } from 'common/test_deps.ts'
+import { assertEquals, assertMatch } from 'common/test_deps.ts'
 import { setCore } from 'common/deps.ts'
 import { main } from './action.ts'
 
@@ -41,7 +41,8 @@ const mockCore = {
     if (name === 'github-app-installation-id') {
       return '789012'
     }
-    if (name === 'github-app-private-key') {
+    // action.yml hands the key over as the env variable INPUT_GITHUB_APP_PRIVATE_KEY, read by this name
+    if (name === 'GITHUB_APP_PRIVATE_KEY') {
       return TEST_PRIVATE_KEY
     }
     return ''
@@ -52,18 +53,21 @@ const mockCore = {
   },
   setFailed: (message: string) => {
     console.error(`Action failed with error: ${message}`)
+    failures.push(message)
   },
   info: (message: string) => {
     console.log(`Info: ${message}`)
   },
 }
 
-const output = {}
+const output: Record<string, string> = {}
+const failures: string[] = []
 
 setCore(mockCore)
 
 Deno.test('should fetch github-token correctly', async () => {
-  const mockFetch = async (url: string, options: RequestInit) => {
+  // Its assertions throw inside main(), which reports them through core.setFailed: hence the check of failures below
+  const mockFetch = (url: string, options: RequestInit) => {
     assertEquals(url.includes('/installations/'), true)
     assertEquals(options.method, 'POST')
     assertEquals(
@@ -80,30 +84,34 @@ Deno.test('should fetch github-token correctly', async () => {
     assertEquals(options.headers?.['Accept'], 'application/vnd.github+json')
     assertEquals(options.headers?.['X-GitHub-Api-Version'], '2022-11-28')
 
-    return new Response(JSON.stringify({ token: 'mock-token' }), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    })
+    return Promise.resolve(
+      new Response(JSON.stringify({ token: 'mock-token' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
   }
 
   globalThis.fetch = mockFetch as typeof fetch
 
+  failures.length = 0
   await main()
 
+  assertEquals(failures, [])
   assertEquals(output['github-token'], 'mock-token')
 })
 
 Deno.test('should handle errors correctly', async () => {
-  const mockFetch = async (url: string, options: RequestInit) => {
-    return new Response('Not Found', { status: 404 })
-  }
+  const mockFetch = () => Promise.resolve(new Response('Not Found', { status: 404 }))
 
   globalThis.fetch = mockFetch as typeof fetch
 
-  try {
-    await main()
-    fail('Expected error to be thrown')
-  } catch {
-    // Expected error to be thrown
-  }
+  failures.length = 0
+  delete output['github-token']
+  // main() reports a failure through core.setFailed, it does not throw
+  await main()
+
+  assertEquals(failures.length, 1)
+  assertMatch(failures[0], /Failed to get access token: 404/)
+  assertEquals(output['github-token'], undefined)
 })
