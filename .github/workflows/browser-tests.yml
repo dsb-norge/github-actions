@@ -1,0 +1,185 @@
+name: "DSB Browser tests"
+#
+# browser-tests.yml: runs a repo's own browser tests, e.g. Playwright. The calling workflow decides when: on a
+# pull request, on a schedule or by hand. The job runs the script the caller names in 'script', which installs,
+# builds and starts what the tests need and runs them. What the job adds is a login to the image registry with
+# pull rights, so that what the script starts can pull DSB's images (e.g. the database image), and, when the
+# caller asks for them, Java with the Maven settings and Node.js with npm pointed at the package firewall, as
+# a build gets them in the CI/CD workflows. See ci-cd/README.md, "Browser tests".
+#
+# The script is the calling repo's own code, on a pull request the pull request's. It runs logged in to the
+# registry as an identity of its own with pull rights, not as the one a build pushes images as, in a job that
+# may ask for more Azure tokens ('id-token: write'). Of the caller's secrets it is given the packages reader
+# alone, beside the job's own token.
+#
+# The calling workflow must grant the 'permissions' the job asks for, which GitHub checks when a run starts:
+#   permissions:
+#     contents: read  # for actions/checkout
+#     id-token: write # for the Azure login
+#     packages: read  # for the job's token, which npm shows the package firewall
+#
+# The calling workflow passes 'secrets: inherit'. The following must be available in the github 'vars' and
+# 'secrets' contexts:
+#   - vars.ORG_DSBNO_AZURE_TENANT_ID              <-- Azure tenant ID for passwordless login to ACR
+#   - vars.ORG_ACR_SUBSCRIPTION_ID                <-- Azure subscription ID where ACR resides
+#   - vars.ORG_ACR_PULL_SERVICE_PRINCIPAL_ID      <-- Azure service principal (client) ID with pull rights to ACR
+#   - vars.ORG_GITHUB_PACKAGES_READER_USERNAME    <-- the user Maven reads the org's packages in GitHub Packages as
+#   - secrets.ORG_GITHUB_PACKAGES_READER_PAT      <-- that user's token
+#
+# The Azure identity must trust this workflow file by name: without a federated credential for it, the step
+# "Login to Azure" fails.
+#
+on:
+  workflow_call:
+    inputs:
+      script:
+        type: string
+        required: true
+        description: |
+          The path, in the calling repo, of a Bash script that installs, builds and starts what the repo's
+          browser tests need, and runs them. It is run with bash, from the root of the repo, logged in to the
+          image registry. The job fails when it exits with anything but 0.
+      runs-on:
+        type: string
+        required: false
+        # The GitHub-hosted larger runner, as in the CI/CD workflows. Any value is used as-is: a plain string.
+        default: "builder-app-platform-ghr-ubuntu-large"
+        description: |
+          Runner for the job, as a plain string: a single GitHub-hosted larger runner name (matched by name).
+          Defaults to 'builder-app-platform-ghr-ubuntu-large'.
+      java-version:
+        type: string
+        required: false
+        default: ""
+        description: |
+          The Java version (Temurin) the script needs. When set, Java is set up and Maven settings that read
+          the org's packages are written before the script runs. Left empty, neither is.
+      nodejs-version:
+        type: string
+        required: false
+        default: ""
+        description: |
+          The Node.js version the script needs. When set, Node.js is set up and npm is pointed at the package
+          firewall before the script runs. Left empty, neither is.
+      artifacts:
+        type: string
+        required: false
+        default: ""
+        description: |
+          What to keep from the run, e.g. the test report: one path or glob per line, from the root of the
+          repo. Kept for 7 days as the artifact 'browser-tests', also when the job fails. A path with nothing
+          in it is skipped. Left empty, nothing is kept.
+
+jobs:
+  browser-tests:
+    name: Browser tests
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 45
+    permissions:
+      contents: read # actions/checkout
+      id-token: write # the Azure login
+      # For github.token, which npm shows the package firewall. The firewall takes the token with these
+      # permissions; whether it would without this one has not been tried.
+      packages: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Read when the script runs Maven or npm: the first two by the Maven settings written below, the third by
+      # the npm settings.
+      DSB_GH_PKG_READ_USER: ${{ vars.ORG_GITHUB_PACKAGES_READER_USERNAME }}
+      DSB_GH_PKG_READ_PAT: ${{ secrets.ORG_GITHUB_PACKAGES_READER_PAT }}
+      NPM_FIREWALL_TOKEN: ${{ github.token }}
+    steps:
+      - name: "🧹 Clean: 🏢 workspace"
+        uses: dsb-norge/directory-recreate@v1
+
+      - name: "⬇ Checkout working branch"
+        uses: actions/checkout@v6
+
+      - name: "🔎 Find the script of the browser tests"
+        id: find-script
+        env:
+          SCRIPT: ${{ inputs.script }}
+        run: |
+          # Find the script of the browser tests
+          if [[ ! -f "${SCRIPT}" ]]; then
+            echo "::error::script: '${SCRIPT//[[:cntrl:]]/ }' is not a file in this repo"
+            exit 1
+          fi
+
+      # The registry login of build-maven-project, as the identity that pulls instead of the one that pushes.
+      - name: "🔑 Login to Azure"
+        uses: azure/login@v3
+        with:
+          tenant-id: ${{ vars.ORG_DSBNO_AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.ORG_ACR_SUBSCRIPTION_ID }}
+          client-id: ${{ vars.ORG_ACR_PULL_SERVICE_PRINCIPAL_ID }}
+
+      - name: "🔑 Login to ACR"
+        id: acr-login
+        env:
+          DOCKER_REGISTRY: dsbacr.azurecr.io # the default of create-build-envs' 'docker-image-registry'
+        run: az acr login --name "${DOCKER_REGISTRY}"
+
+      # The org's packages, as the first repository of create-build-envs' 'maven-user-settings-repositories-yml'.
+      - name: "☕ Configure Maven settings"
+        if: inputs.java-version != ''
+        uses: dsb-norge/github-actions/ci-cd/configure-maven-settings@v4
+        with:
+          user-settings-repositories-yml: |
+            repositories:
+              - id: "github-dsb-norge"
+                name: "GitHub: dsb-norge"
+                url: "https://maven.pkg.github.com/dsb-norge/.github"
+                username: "${env.DSB_GH_PKG_READ_USER}"
+                password: "${env.DSB_GH_PKG_READ_PAT}"
+
+      - name: "☕ Set up Java"
+        if: inputs.java-version != ''
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+          overwrite-settings: false # do not overwrite settings.xml from the configure-maven-settings action
+
+      - name: "🌐 Set up Node.js"
+        if: inputs.nodejs-version != ''
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ inputs.nodejs-version }}
+          # A restored cache serves tarballs without asking the firewall, so it stays off.
+          package-manager-cache: false
+
+      # All npm packages go through GitHub package firewall, with the settings of build-nodejs-project, which
+      # explains them. Its check of where package-lock.json resolves from is not made here.
+      - name: "🌐 Configure npm registries"
+        if: inputs.nodejs-version != ''
+        run: |
+          NPMRC="${RUNNER_TEMP}/.npmrc"
+          cat > "${NPMRC}" <<'EOF'
+          registry=https://package-firewall.githubapp.com/npm/enterprises/dsb-no
+          //package-firewall.githubapp.com/npm/enterprises/dsb-no/:_authToken=${NPM_FIREWALL_TOKEN}
+          EOF
+          {
+            echo "NPM_CONFIG_USERCONFIG=${NPMRC}"
+            echo "NPM_CONFIG_REGISTRY=https://package-firewall.githubapp.com/npm/enterprises/dsb-no"
+            echo "NPM_CONFIG_REPLACE_REGISTRY_HOST=npmjs"
+          } >> "$GITHUB_ENV"
+
+      - name: "🎭 Run the browser tests"
+        id: run-script
+        env:
+          SCRIPT: ${{ inputs.script }}
+        run: bash "${SCRIPT}"
+
+      - name: "📦 Keep what the caller listed"
+        id: keep
+        if: ${{ !cancelled() && inputs.artifacts != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-tests
+          path: ${{ inputs.artifacts }}
+          if-no-files-found: ignore
+          retention-days: 7
+          overwrite: true # a re-run of the job in the same run replaces what the earlier attempt kept
