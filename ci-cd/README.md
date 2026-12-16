@@ -261,6 +261,50 @@ jobs:
   - After prod has moved: the routing and the old repo's deploy come out, and `ci-cd-default.yml` is retired once no repo calls it.
   - What is left is the new repo's way alone: build, a `tag.yaml` bump by pull request, and PR environments through `pr-environment.yml`.
 
+### Browser tests
+
+`.github/workflows/browser-tests.yml` is a reusable workflow of its own that runs a repo's own browser tests, e.g. Playwright. It is no part of the CI/CD workflows: a repo that wants it calls it from a workflow of its own, and that workflow's events decide when the tests run, on a pull request, on a schedule or by hand.
+
+```yaml
+name: "Browser tests"
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+  packages: read
+
+jobs:
+  browser-tests:
+    uses: dsb-norge/github-actions/.github/workflows/browser-tests.yml@v4
+    secrets: inherit
+    with:
+      script: e2e/run-in-ci.sh
+      java-version: "25"
+      nodejs-version: "24"
+      artifacts: |
+        e2e/playwright-report
+        backend/target/browser-tests-backend.log
+```
+
+- **The script does the work.** `script` is the path, in the calling repo, of a Bash script. It installs, builds and starts what the tests need, and runs them. The job runs it with `bash`, from the root of the repo, and fails when it exits with anything but 0. A path that is not a file in the repo fails the job before anything else.
+- **What the job gives the script:**
+  - A login to the image registry with pull rights, so that what the script starts can pull DSB's images, e.g. the database image.
+  - With `java-version`: that Java (Temurin), and Maven settings that read the org's packages, as a build gets them in the CI/CD workflows.
+  - With `nodejs-version`: that Node.js, with npm pointed at the package firewall, as a build gets it. `build-nodejs-project`'s check of where `package-lock.json` resolves from is not made.
+  - Nothing else is installed. The script installs the browser itself, e.g. `npx playwright install --with-deps chromium`.
+- **What is kept.** `artifacts` lists files and directories, one path or glob per line, from the root of the repo. They are uploaded as the artifact `browser-tests`, kept for 7 days, also when the job fails. A path with nothing in it is skipped.
+- **The runner** is `runs-on`, by default `builder-app-platform-ghr-ubuntu-large`, which is fresh for every job: the script cleans up nothing.
+- **The job has 45 minutes,** then it is cancelled.
+- **The caller** grants `contents: read`, `id-token: write` and `packages: read`, and passes `secrets: inherit`, for the org's packages reader.
+- **The Azure identity this workflow signs in as** (ACR pull, `ORG_ACR_PULL_SERVICE_PRINCIPAL_ID`) must trust this workflow file by name: without a federated credential for it, the step "Login to Azure" fails.
+- **The script is the calling repo's own code.** It runs logged in to the registry as an identity of its own with pull rights, not as the one a build pushes images as, in a job with `id-token: write`. Called on a pull request, it is the pull request's code; called on a schedule, the default branch's. Of the caller's secrets it is given the packages reader alone, beside the job's own token.
+- **Tests that reach nothing outside the job** are the ones this is made for: the job has no access to any env, and gives the script no secret of the app's.
+
 ## Maintenance
 
 ### Development
