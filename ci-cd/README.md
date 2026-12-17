@@ -154,11 +154,11 @@ The values are normalized to real booleans by `create-build-envs` and default to
 
 ### Static environments
 
-On a push to the default branch, the reusable workflows deploy every app to the environments in its `static-deploy-environments`, which `ci-cd-gitops.yml` defaults to `dev, test`. How each env is deployed depends on which GitOps repo it lives in, see [ci-cd-gitops.yml](#ci-cd-gitopsyml-for-app-repos-moving-to-the-new-gitops-repo).
+On a push to the default branch, `ci-cd-gitops.yml` deploys every app to the environments in its `static-deploy-environments`, which it defaults to `dev, test`, by a pull request in the GitOps repo for each, see [ci-cd-gitops.yml](#ci-cd-gitopsyml-the-cicd-workflow-for-app-repos).
 
 #### Keeping an app out of them
 
-Set `static-deploy-skip: true` on an app in `apps` to leave it out. The app is still built, its image pushed and the commit tagged with its version, but no static environment is bumped to it, so each keeps the version it runs. Both the YAML boolean and the quoted string `"true"` are accepted; `create-build-envs` normalizes the value to a boolean that defaults to `false`. When every app in the run is left out, the job skips the deploy and makes no commit in `app-config-repo`.
+Set `static-deploy-skip: true` on an app in `apps` to leave it out. The app is still built, its image pushed and the commit tagged with its version, but no static environment is bumped to it, so each keeps the version it runs. Both the YAML boolean and the quoted string `"true"` are accepted; `create-build-envs` normalizes the value to a boolean that defaults to `false`. When every app in the run is left out, nothing is bumped.
 
 ```yaml
 apps: |
@@ -203,9 +203,9 @@ jobs:
     # ... reads ${{ needs.ci-cd.outputs.pr-images }}
 ```
 
-### ci-cd-gitops.yml: for app repos moving to the new GitOps repo
+### ci-cd-gitops.yml: the CI/CD workflow for app repos
 
-`.github/workflows/ci-cd-gitops.yml` is the CI/CD workflow for app repos whose envs move to a new GitOps repo, `dsb-norge/azure-kubernetes-ikt-app-platform-apps-config`, laid out `apps/<app>/<env>/`. It replaced the retired default workflow, which deployed through the old GitOps repo (`apps/<env>/<app>/`), and took the same inputs, plus `pr-environments`, which is retired. It preserves the old repo's behavior for explicit static environment lists while using `dev, test` instead of the old workflow's `dev` when that list is omitted or whitespace-only.
+`.github/workflows/ci-cd-gitops.yml` is the CI/CD workflow for app repos. It deploys through the GitOps repo `dsb-norge/azure-kubernetes-ikt-app-platform-apps-config`, laid out `apps/<app>/<env>/`, for the envs `dev`, `test` and `prod`.
 
 ```yaml
 jobs:
@@ -218,47 +218,41 @@ jobs:
         - application-name: my-app
 ```
 
-- **Where each env lives is decided on every run.** `create-matrix` asks the new repo whether it has `apps/<application-name>/<env>/` on its default branch, for `dev`, `test` and `prod`. It reads the repo with a token from the org's CI/CD App, scoped to that repo. If the directory is there the env lives in the new repo, where Argo CD reads it; if not, in the old one.
-  - The step logs the answer per app.
-  - Any answer from GitHub other than the directory or "not found" fails the run, rather than writing to the wrong repo.
+- **Each app's directories are checked on every run.** `create-matrix` asks the GitOps repo whether it has `apps/<application-name>/<env>/` on its default branch, for `dev`, `test` and `prod`, and logs the answer per app. It reads the repo with a token from the org's CI/CD App, scoped to that repo.
+  - Any answer from GitHub other than the directory or "not found" fails the run.
   - An app name that can't be a directory there fails the run too.
-- **Switching can happen before an env moves.** Explicit `static-deploy-environments` lists route and deploy as before. An omitted or whitespace-only list uses this workflow's `dev, test` default rather than the old workflow's `dev`, and a skipped app still goes to no static environment.
-- **Moving an env changes no app repo.** An env moves when its conversion pull request merges into the new repo, creating `apps/<app>/<env>/` for every app. From the next run on, every app repo on this workflow takes the new repo's way for that env. So every app repo that deploys to an env must be on this workflow before that env moves.
-- **Static environments.** On a push, an app with no `static-deploy-environments` (including a value empty after trimming) gets `dev, test`; a non-empty explicit list is unchanged. `static-deploy-skip: true` still wins and excludes the app from every static environment. Each app's environments in the old repo are deployed by the same commit as before. Those in the new repo are left out of that commit and bumped by pull request instead, in the job `bump-new-gitops-repo`, one matrix entry per app and env:
-  - When `test` comes from this default and `apps/<app>/test/` does not exist in the new repo, a push or manual run warns, names the app, and skips test. It never sends that defaulted test to the old repo. Test will deploy once that directory exists in the new GitOps repo; set `static-deploy-environments: dev` to silence the warning.
-  - The branch `bump/<app>/<env>` is reset to the new repo's `main`, with one commit that changes only `apps/<app>/<env>/tag.yaml`, the tag on the line marked `# replaced-by-auto-bumper` set to the build's version. It is force-pushed, a pull request is opened if none is open, and auto-merge (rebase) is enabled, so it merges itself once the repo's checks pass. A newer build's bump replaces an older one's on the same branch.
-  - When the new repo's `main` holds that version already, nothing is pushed and no pull request is opened. A bump pull request already open for that app and env is left as it is: a build never closes one.
-  - A build never bumps back. A version older than the one the new repo's `main` holds, or than the one an open bump pull request for that app and env holds, changes nothing, and the job succeeds with a warning naming both versions. Versions are compared as `<yyyy>.<mm>.<dd>.<n>`, part by part as numbers; one of another form is compared with nothing and bumped. The versions come from the build runner's clock, so a change of the runner's clock or time zone can make a newer build look older: the warning is how that shows.
-  - One bump of an app's env runs at a time in a repo (`concurrency`, never cancelled in progress); a newer run's bump waits for the running one and replaces an older one still waiting. The replaced job ends cancelled, so `ci-cd-conclusion` fails and the older run shows red, although nothing went wrong: the newer run bumps in its place. **The caller's builds of its default branch must run one at a time**, as the old repo's deploy already needs: give the calling workflow a `concurrency` group for pushes to that branch.
-  - Which envs a build bumps is decided from the workflow's `dev, test` default or an explicit `static-deploy-environments`, then `static-deploy-skip`, GitOps routing, and deploying only from the default branch unless `static-deploy-from-default-branch-only: false`.
-  - It runs as the org's CI/CD App (`ORG_CICD_APP_*`), with a token scoped to the new repo, `contents: write` and `pull_requests: write`; not as `GITHUB_TOKEN`, since the new repo's required checks don't run on events made with it. The App's commit and pull request are its bot user's.
-  - The bump is the action `bump` that the job uses, which also makes the new repo's "Bump version" pull requests, so every bump pull request there has one shape. Test's bumps use the action at the reconciler's `main` and every other env's at its `release` (the reconciler's two channels, its design 4.7 and R100), so a change to the bump reaches test first and dev and prod only once released. It needs the runner's `python3`, 3.12 or later, and nothing installed.
+- **Static environments.** On a push or a manual run, an app with no `static-deploy-environments` (including a value empty after trimming) gets `dev, test`; a non-empty explicit list is used as written. `static-deploy-skip: true` wins and excludes the app from every static environment. Each env is bumped by pull request in the GitOps repo, in the job `bump-new-gitops-repo`, one matrix entry per app and env.
+  - **A missing directory fails the run.** When an env the app deploys to has no `apps/<app>/<env>/` in the GitOps repo, `deploy-to-static` fails before anything is bumped or the commit tagged, with an error per app and env: `<app>: static environment '<env>' has no directory apps/<app>/<env>/ in dsb-norge/azure-kubernetes-ikt-app-platform-apps-config. Have it created there, or leave '<env>' out of the app's 'static-deploy-environments'.` This holds for every env of an explicit list, and for `dev` of the default list. A name that is not `dev`, `test` or `prod` (such as `Dev`, or `dev test` without a comma) fails the same way. The check runs only when deploying is allowed from the calling branch, so a run that deploys nothing never fails on it.
+  - **The one exception: a defaulted `test`.** When `test` comes from the default list and `apps/<app>/test/` does not exist, a push or manual run warns, names the app, and skips test. Test will deploy once that directory exists; set `static-deploy-environments: dev` to silence the warning.
+  - The branch `bump/<app>/<env>` is reset to the GitOps repo's `main`, with one commit that changes only `apps/<app>/<env>/tag.yaml`, the tag on the line marked `# replaced-by-auto-bumper` set to the build's version. It is force-pushed, a pull request is opened if none is open, and auto-merge (rebase) is enabled, so it merges itself once the repo's checks pass. A newer build's bump replaces an older one's on the same branch.
+  - When the GitOps repo's `main` holds that version already, nothing is pushed and no pull request is opened. A bump pull request already open for that app and env is left as it is: a build never closes one.
+  - A build never bumps back. A version older than the one the GitOps repo's `main` holds, or than the one an open bump pull request for that app and env holds, changes nothing, and the job succeeds with a warning naming both versions. Versions are compared as `<yyyy>.<mm>.<dd>.<n>`, part by part as numbers; one of another form is compared with nothing and bumped. The versions come from the build runner's clock, so a change of the runner's clock or time zone can make a newer build look older: the warning is how that shows.
+  - One bump of an app's env runs at a time in a repo (`concurrency`, never cancelled in progress); a newer run's bump waits for the running one and replaces an older one still waiting. The replaced job ends cancelled, so `ci-cd-conclusion` fails and the older run shows red, although nothing went wrong: the newer run bumps in its place. **The caller's builds of its default branch must run one at a time**: give the calling workflow a `concurrency` group for pushes to that branch.
+  - Which envs a build bumps is decided from the workflow's `dev, test` default or an explicit `static-deploy-environments`, then `static-deploy-skip`, the check of the app's directories, and deploying only from the default branch unless `static-deploy-from-default-branch-only: false`.
+  - It runs as the org's CI/CD App (`ORG_CICD_APP_*`), with a token scoped to the GitOps repo, `contents: write` and `pull_requests: write`; not as `GITHUB_TOKEN`, since the GitOps repo's required checks don't run on events made with it. The App's commit and pull request are its bot user's.
+  - The bump is the action `bump` that the job uses, which also makes the GitOps repo's "Bump version" pull requests, so every bump pull request there has one shape. Test's bumps use the action at the reconciler's `main` and every other env's at its `release` (the reconciler's two channels), so a change to the bump reaches test first and dev and prod only once released. It needs the runner's `python3`, 3.12 or later, and nothing installed.
   - The job's result counts in `ci-cd-conclusion`.
   - The job runs with `permissions: {}`: it takes none of the caller's `GITHUB_TOKEN` permissions, using only the App's token.
-  - **A green run doesn't mean the env is deployed.** The job succeeds once the pull request is open and set to merge itself. It merges only when the new repo's checks pass, and it may wait on them, or stay open when auto-merge is refused (the job then warns). Argo CD deploys the version once the pull request has merged.
-  - **A failure in the old repo's deploy skips every bump of that run.** The job needs `deploy-to-static`, so when that job fails, no env in the new repo is bumped by that run either.
-- **PR environments.** Each app without `pr-deploy-skip: true` gets its PR environment in dev, the way that matches where its dev lives (`route`):
-  - Dev in the old repo: as the old workflow deployed it, and tears it down on close. Once the app's dev has moved, this teardown no longer runs, for the job below tears down.
-  - Dev in the new repo: through the reusable workflow `pr-environment.yml` in `dsb-infra/entra-id-terraform-ikt-app-platform-app-registrations`, at its `release` branch, the reconciler's released code, in the job `pr-environment-dev`.
-    - The app's PR image is built as before.
-    - Its `pr-deploy-additional-helm-values`, `pr-deploy-app-config-branch` and `pr-deploy-comment-additional-text` are ignored, since the PR environment is derived from the app's config in the new repo; the run logs which apps that applies to.
-    - When the new repo has a branch named as the pull request's head branch, the PR environment reads its config from that branch, else from the new repo's default branch; the run logs which. Any answer from GitHub other than the branch or "not found" fails the run. The branch is not looked up for a pull request from a fork, which always reads the default branch, nor on close, since a teardown reads no config.
-    - The job runs after `pr-images`, on `opened`, `synchronize`, `reopened` and `closed`. It passes `apps` (those apps, by name), `images` (`pr-images`, cut down to them), `pr-number` and `config-ref` (the config branch, or empty), and on `closed` it tears the PR environment down.
-    - **One app's failed build leaves out that app alone**, as the old PR environment in dev, deployed inside each app's own build job, does. The build job of each such app records its success at its end, as an artifact `pr-built-<version>-<app>`; when the pull request has PR environments in dev, `pr-images` runs when some builds failed too, reads those markers through the API (the caller's `actions` permission covers it; a failed read is tried three times), and lists for this job only the apps that built. The job deploys those, with their images; an app whose build failed keeps the PR environment it has, if any. When no app built, the job doesn't run. On `closed` it tears down every listed app, whatever the builds. `ci-cd-conclusion` still fails the run for the failed build, and the output `pr-images` is set only when every build succeeded, as before.
-    - A repo with no app in a PR environment in dev uploads no marker and reads none, and `pr-images` runs only when every build succeeded, as before.
-    - Pull requests opened by `dependabot[bot]` or `renovate[bot]` get none, whoever pushes to or closes them. The job's result counts in `ci-cd-conclusion`.
-    - On close, the job tears down only the apps it lists then. An app that left the list while the pull request was open, by gaining `pr-deploy-skip: true` or leaving `apps`, keeps its PR environment until the new repo's nightly sweep, which removes the PR environments of closed pull requests by what each one records.
+  - **A green run doesn't mean the env is deployed.** The job succeeds once the pull request is open and set to merge itself. It merges only when the GitOps repo's checks pass, and it may wait on them, or stay open when auto-merge is refused (the job then warns). Argo CD deploys the version once the pull request has merged.
+  - **A failure in `deploy-to-static` skips every bump of that run.** The job needs `deploy-to-static`, so when that job fails, for a missing directory or anything else, no env is bumped by that run.
+- **PR environments.** Each app without `pr-deploy-skip: true` and with `apps/<app>/dev/` in the GitOps repo gets its PR environment in dev, through the reusable workflow `pr-environment.yml` in `dsb-infra/entra-id-terraform-ikt-app-platform-app-registrations`, at its `release` branch, the reconciler's released code, in the job `pr-environment-dev`.
+  - An app without `pr-deploy-skip: true` whose `apps/<app>/dev/` is missing gets none, and the pull request's run warns: `<app>: no PR environment in dev, as dsb-norge/azure-kubernetes-ikt-app-platform-apps-config has no apps/<app>/dev/. It gets one once that directory exists, or set 'pr-deploy-skip: true' to silence this warning.` The run does not fail for it.
+  - The app's PR image is built as before.
+  - The PR environment is derived from the app's config in the GitOps repo.
+  - When the GitOps repo has a branch named as the pull request's head branch, the PR environment reads its config from that branch, else from the GitOps repo's default branch; the run logs which. Any answer from GitHub other than the branch or "not found" fails the run. The branch is not looked up for a pull request from a fork, which always reads the default branch, nor on close, since a teardown reads no config.
+  - The job runs after `pr-images`, on `opened`, `synchronize`, `reopened` and `closed`. It passes `apps` (those apps, by name), `images` (`pr-images`, cut down to them), `pr-number` and `config-ref` (the config branch, or empty), and on `closed` it tears the PR environment down.
+  - **One app's failed build leaves out that app alone.** The build job of each such app records its success at its end, as an artifact `pr-built-<version>-<app>`; when the pull request has PR environments in dev, `pr-images` runs when some builds failed too, reads those markers through the API (the caller's `actions` permission covers it; a failed read is tried three times), and lists for this job only the apps that built. The job deploys those, with their images; an app whose build failed keeps the PR environment it has, if any. When no app built, the job doesn't run. On `closed` it tears down every listed app, whatever the builds. `ci-cd-conclusion` still fails the run for the failed build, and the output `pr-images` is set only when every build succeeded, as before.
+  - A repo with no app in a PR environment in dev uploads no marker and reads none, and `pr-images` runs only when every build succeeded, as before.
+  - Pull requests opened by `dependabot[bot]` or `renovate[bot]` get none, whoever pushes to or closes them. The job's result counts in `ci-cd-conclusion`.
+  - On close, the job tears down only the apps it lists then. An app that left the list while the pull request was open, by gaining `pr-deploy-skip: true` or leaving `apps`, keeps its PR environment until the GitOps repo's nightly sweep, which removes the PR environments of closed pull requests by what each one records.
+- **Fields of `apps` that nothing reads any more** are accepted, so no caller breaks, and each run writes a notice naming the field and the apps that set it: `app-config-repo`, `pr-deploy-additional-helm-values`, `pr-deploy-aks-cluster-name`, `pr-deploy-aks-resource-group`, `pr-deploy-aks-creds-tenant-id`, `pr-deploy-aks-creds-subscription-id`, `pr-deploy-aks-creds-service-principal-id`, `pr-deploy-app-config-branch`, `pr-deploy-argo-applications-url`, `pr-deploy-comment-additional-text`, `pr-deploy-comment-prefix`, `pr-deploy-k8s-application-name` and `pr-deploy-k8s-namespace`. They configured deploys through another config repo and PR environments this workflow deployed itself.
 - **`pr-environments` is retired.** It took `test`, for PR environments in test, which has none any more. Any non-empty value fails the run with "test has no PR environments any more": leave the input out. It stays declared, so a caller still passing it gets that message rather than a run GitHub refuses when it starts.
+- **The workflow's inputs and outputs only grow.** Callers pin `@v4`, and GitHub checks a called workflow's inputs when every run starts, so an input is never removed or renamed: one that falls out of use stays declared, and the run says so when a caller sets it.
 - **The caller** must be a private repository of the enterprise, grant `id-token: write`, `contents: read` and `pull-requests: write` (`write-all` covers them), and pass `secrets: inherit`.
   - GitHub reads every called workflow, and checks its access and permissions, when a run starts and before any job's `if`. So this holds for every caller of `ci-cd-gitops.yml`, whether or not any of its apps has a PR environment through `pr-environment.yml`.
-  - That is why `pr-environment.yml` was called from this file and not from the old workflow.
   - The same private repo's action `bump` is fetched only when a job uses it, with the same access.
-- **The org's CI/CD App** signs in by its client ID: every token in this workflow comes from `vars.ORG_CICD_APP_CLIENT_ID`, with `vars.ORG_CICD_APP_INSTALLATION_ID` and `secrets.ORG_CICD_APP_PRIVATE_KEY`, through `get-github-app-installation-token`'s `github-app-client-id`.
-- **The Azure identities this workflow signs in as** (ACR push and delete, and dev's AKS for PR environments) must trust this workflow file.
-- **The end shape.**
-  - After dev has moved: the old dev PR environment and dev's old-repo deploy come out of this file.
-  - After prod has moved: the routing and the old repo's deploy come out. The old default workflow is already retired, since no repo called it any more.
-  - What is left is the new repo's way alone: build, a `tag.yaml` bump by pull request, and PR environments through `pr-environment.yml`.
+- **The org's CI/CD App** signs in by its client ID: every token in this workflow comes from `vars.ORG_CICD_APP_CLIENT_ID`, with `vars.ORG_CICD_APP_INSTALLATION_ID` and `secrets.ORG_CICD_APP_PRIVATE_KEY`, through `get-github-app-installation-token`'s `github-app-client-id`. Only two jobs take a token: `create-matrix`, to read the GitOps repo, and `bump-new-gitops-repo`, to write it.
+- **The Azure identities this workflow signs in as** (ACR push and delete) must trust this workflow file.
 
 #### The `apps` input
 
@@ -266,7 +260,7 @@ Specification of the applications to build and deploy: a YAML list, passed as a 
 
 **Required field:**
 
-- **`application-name`** - string. It must be a name the new GitOps repo can have a directory for: lowercase letters, digits and `-`, starting and ending with a letter or digit.
+- **`application-name`** - string. It must be a name the GitOps repo can have a directory for: lowercase letters, digits and `-`, starting and ending with a letter or digit.
 
 **Semi-optional fields:**
 
@@ -279,7 +273,7 @@ Specification of the applications to build and deploy: a YAML list, passed as a 
   `maven-library` is never detected; it is set explicitly, for `ci-cd-build-deploy-maven-lib.yml`.
 - **`application-description`** - string. Optional when the detected source file has a description: `<project><description>` in `pom.xml`, `"description"` in `package.json`, `deno.json` or `deno.jsonc`, or `[project] description` in `pyproject.toml`.
 
-**Other optional fields** have defaults that work out of the box. For the fields and their defaults, see `inputs` of the [create-build-envs](create-build-envs/action.yml) action. The fields that shape a PR environment in dev (`pr-deploy-additional-helm-values`, `pr-deploy-app-config-branch` and `pr-deploy-comment-additional-text`) are ignored for an app whose dev lives in the new GitOps repo, as described above.
+**Other optional fields** have defaults that work out of the box. For the fields and their defaults, see `inputs` of the [create-build-envs](create-build-envs/action.yml) action. The fields that shaped deploys through another config repo and the PR environments this workflow deployed itself (`app-config-repo` and most `pr-deploy-*` fields) are ignored, as described above; `pr-deploy-skip` and `pr-image-build` still apply.
 
 The secrets and variables the caller must have available are listed at the top of [ci-cd-gitops.yml](../.github/workflows/ci-cd-gitops.yml).
 
@@ -496,7 +490,7 @@ git push -f origin "refs/tags/${moveTag}"   # push the updated tag remotely
 
 ## CI/CD Workflow Diagram
 
-The following flowchart shows the jobs of `ci-cd-gitops.yml`, their main steps and their dependencies (`needs`). `route` is the per app and env answer of `create-matrix` to which GitOps repo each env lives in, see [ci-cd-gitops.yml](#ci-cd-gitopsyml-for-app-repos-moving-to-the-new-gitops-repo).
+The following flowchart shows the jobs of `ci-cd-gitops.yml`, their main steps and their dependencies (`needs`). `gitops-envs` is the per app and env answer of `create-matrix` whether the GitOps repo has `apps/<app>/<env>/`, see [ci-cd-gitops.yml](#ci-cd-gitopsyml-the-cicd-workflow-for-app-repos).
 
 ```mermaid
 flowchart TD
@@ -504,13 +498,12 @@ flowchart TD
 
     subgraph createMatrixJob["create-matrix"]
         createMatrix["create-app-vars-matrix"]
-        routeStep["Route: which GitOps repo each app's envs live in"]
+        gitopsEnvs["Check: each app's directories in the GitOps repo"]
         codeqlMatrix["CodeQL build matrix"]
-        createMatrix --> routeStep --> codeqlMatrix
+        createMatrix --> gitopsEnvs --> codeqlMatrix
     end
 
     subgraph buildDeployJob["build-deploy (matrix)"]
-        getToken["get-github-app-installation-token"]
         createEnvs["create-build-envs"]
         cacheRestore["dependencies-cache-restore"]
         appTypeCheck{App Type?}
@@ -521,13 +514,11 @@ flowchart TD
         dockerBuild["build-docker-image"]
         cacheSave["Prune own artifacts, save dependencies cache"]
         eventTypeCheck{Event Type?}
-        ephemeralDeploy["deploy-to-ephemeral (dev routed old)"]
-        builtMarker["Record: the build succeeded (dev routed new)"]
-        teardownPR["teardown-pr-environment (dev routed old)"]
+        builtMarker["Record: the build succeeded (PR environment in dev)"]
         deletePR["delete-pr-images-from-acr, delete-pr-github-caches"]
         pruneImages["prune-images-from-acr"]
 
-        getToken --> createEnvs --> cacheRestore --> appTypeCheck
+        createEnvs --> cacheRestore --> appTypeCheck
         appTypeCheck -- "spring-boot" --> mavenBuild --> mavenDockerBuild
         appTypeCheck -- "vue" --> npmBuild --> dockerBuild
         appTypeCheck -- "python" --> pythonBuild --> dockerBuild
@@ -535,9 +526,8 @@ flowchart TD
         mavenDockerBuild --> cacheSave
         dockerBuild --> cacheSave
         cacheSave --> eventTypeCheck
-        eventTypeCheck -- "PR" --> ephemeralDeploy
         eventTypeCheck -- "PR" --> builtMarker
-        eventTypeCheck -- "PR closed" --> teardownPR --> deletePR
+        eventTypeCheck -- "PR closed" --> deletePR
         eventTypeCheck -- "push/manual" --> pruneImages
     end
 
@@ -551,15 +541,15 @@ flowchart TD
     subgraph deployStaticJob["deploy-to-static (push/manual)"]
         collectEnvs["collect-build-envs"]
         deployCheck["deploy-multiple-to-static-is-allowed"]
-        skipFilter["Leave out apps with static-deploy-skip, split envs by route"]
-        staticDeploy["deploy-multiple-to-static (envs routed old)"]
+        skipFilter["List the bumps, leaving out apps with static-deploy-skip"]
+        missingDir(["Fail: an env without its directory in the GitOps repo"])
         versionTag["Add Git Version Tag"]
         collectEnvs --> deployCheck -- "allowed" --> skipFilter
-        skipFilter -- "envs routed old" --> staticDeploy --> versionTag
-        skipFilter -- "none routed old" --> versionTag
+        skipFilter -- "every directory present" --> versionTag
+        skipFilter -- "a directory missing" --> missingDir
     end
 
-    subgraph bumpJob["bump-new-gitops-repo (matrix, envs routed new)"]
+    subgraph bumpJob["bump-new-gitops-repo (matrix, one per app and env)"]
         bump["bump: tag.yaml by pull request, auto-merge"]
     end
 
@@ -570,7 +560,7 @@ flowchart TD
         prCollectEnvs --> prBuilt --> prImagesList
     end
 
-    subgraph prEnvJob["pr-environment-dev (PR, dev routed new)"]
+    subgraph prEnvJob["pr-environment-dev (PR, apps with a dev directory)"]
         prEnv["pr-environment.yml (called workflow): deploy, or tear down on close"]
     end
 

@@ -967,7 +967,7 @@ jobs:
           token: ${{ steps.auth.outputs.github-token }}
           persist-credentials: true # the bump pushes its branch as the app
 
-      # The reconciler's two channels (its design 4.7, R100): test bumps with the action at main, so a change to the
+      # The reconciler's two channels: test bumps with the action at main, so a change to the
       # bump is exercised there first; every other env with the action at release, which only the release gate moves.
       # The two steps are the same but for the ref.
       - name: "🆕 Bump: ${{ matrix.bump.app }} in ${{ matrix.bump.env }} to ${{ matrix.bump.tag }}"
