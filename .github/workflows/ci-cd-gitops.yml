@@ -1,15 +1,15 @@
 name: "DSB Build, push and deploy (GitOps)"
 #
-# ci-cd-gitops.yml: ci-cd-default.yml for app repos moving to the new GitOps repo,
-# dsb-norge/azure-kubernetes-ikt-app-platform-apps-config (laid out apps/<app>/<env>/). It does what
-# ci-cd-default.yml does for every env that still lives in the old repo, and the new repo's way for every env
+# ci-cd-gitops.yml: the CI/CD workflow for app repos deploying through the new GitOps repo,
+# dsb-norge/azure-kubernetes-ikt-app-platform-apps-config (laid out apps/<app>/<env>/). It replaced the retired
+# default CI/CD workflow, which deployed through the old GitOps repo (laid out apps/<env>/<app>/). It does what the
+# old workflow did for every env that still lives in the old repo, and the new repo's way for every env
 # that has moved, decided per app and env on each run by whether the new repo has apps/<app>/<env>/ on its
-# default branch (create-matrix, 'route'). So an app repo switches to this workflow whenever it likes before its
-# env moves, with explicit environment lists unchanged; unlike ci-cd-default.yml, an omitted list defaults to
+# default branch (create-matrix, 'route'). So an app repo could switch to this workflow whenever it liked before
+# its env moved, with explicit environment lists unchanged; unlike the old workflow, an omitted list defaults to
 # dev and test. The move of an env is the conversion pull request into the new repo, and no app repo changes that
-# day. ci-cd-default.yml is left as it is, and its callers never depend on the workflow called below. Once dev
-# and then prod have moved, the old paths are taken out of this file, and it ends as the new repo's workflow
-# alone. See ci-cd/README.md, "ci-cd-gitops.yml".
+# day. Once dev and then prod have moved, the old paths are taken out of this file, and it ends as the new repo's
+# workflow alone. See ci-cd/README.md, "ci-cd-gitops.yml".
 #
 # The job pr-environment-dev calls the reusable workflow
 # dsb-infra/entra-id-terraform-ikt-app-platform-app-registrations/.github/workflows/pr-environment.yml@release,
@@ -222,7 +222,7 @@ jobs:
           for APP in "${APPS[@]}"; do
             # A name the GitOps repo can have a directory for, and nothing that changes the path.
             if [[ ! "${APP}" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
-              echo "::error::'${APP//[[:cntrl:]]/ }' can't be a directory of ${GITOPS_REPOSITORY}; rename the app or stay on ci-cd-default.yml"
+              echo "::error::'${APP//[[:cntrl:]]/ }' can't be a directory of ${GITOPS_REPOSITORY}; rename the app"
               exit 1
             fi
             TEST_IS_DEFAULTED="$(jq -r --arg app "${APP}" '
@@ -673,7 +673,7 @@ jobs:
           && github.actor != 'renovate[bot]'
           && matrix.app-vars['pr-deploy-skip'] != true
           && fromJSON(needs.create-matrix.outputs.route)[matrix.app-vars.application-name].dev == 'old'
-        # The PR environment in dev as ci-cd-default.yml deploys it, only while the app's dev lives in the old
+        # The PR environment in dev as the old workflow deployed it, only while the app's dev lives in the old
         # GitOps repo ('route'). Once it has moved, the job pr-environment-dev deploys it through pr-environment.yml.
         uses: dsb-norge/github-actions/ci-cd/deploy-to-ephemeral@v4
         with:
@@ -907,7 +907,7 @@ jobs:
 
       - name: "🧊 Leave out apps with 'static-deploy-skip'"
         id: static-deploy-apps
-        # As in ci-cd-default.yml, and then routed per env ('route' from create-matrix).
+        # As in the old workflow, and then routed per env ('route' from create-matrix).
         # An app with 'static-deploy-skip: true' is still built, its image pushed and the commit tagged
         # with its version, but no static environment is bumped to it: each keeps the version it runs.
         # create-build-envs normalizes the flag to a boolean. When every app is left out, the token and

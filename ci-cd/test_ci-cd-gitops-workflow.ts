@@ -38,7 +38,6 @@ interface CommandResult {
 }
 
 const gitopsWorkflowPath = '../.github/workflows/ci-cd-gitops.yml'
-const defaultWorkflowPath = '../.github/workflows/ci-cd-default.yml'
 const createBuildEnvsActionPath = './create-build-envs/action.yml'
 
 async function readWorkflow(path: string): Promise<Workflow> {
@@ -180,12 +179,6 @@ Deno.test('ci-cd-gitops workflow sets its own static environments default', asyn
   for (const jobName of ['build-deploy', 'codeql']) {
     const step = getStep(gitopsWorkflow, jobName, 'build-env')
     assertEquals(step.with?.['static-deploy-environments'], '${{ env.STATIC_DEPLOY_ENVIRONMENTS_DEFAULT }}')
-  }
-
-  const defaultWorkflow = await readWorkflow(defaultWorkflowPath)
-  for (const jobName of ['build-deploy', 'codeql']) {
-    const step = getStep(defaultWorkflow, jobName, 'build-env')
-    assertEquals(step.with?.['static-deploy-environments'], undefined)
   }
 
   const action = parseYaml(await Deno.readTextFile(createBuildEnvsActionPath)) as ActionDefinition
