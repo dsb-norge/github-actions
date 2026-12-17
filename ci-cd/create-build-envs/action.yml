@@ -166,7 +166,7 @@ inputs:
     required: false
     default: "dsb-norge/azure-kubernetes-config"
   app-config-repo-token:
-    description: "Token for performing checkout and commits to the above repo during deploy. This input is required when deploying apps."
+    description: "Token for performing checkout and commits to the above repo during deploy. This input is required when deploying apps. Without it, no config branch is looked up for PR deploys and 'main' is used."
     required: false
     default: ""
   static-deploy-environments:

@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects, fail } from 'common/test_deps.ts'
+import { assertEquals } from 'common/test_deps.ts'
 import { mockCore, mockOutputs, resetMockCore } from 'common/utils/mock-core.ts'
 import { setCore } from 'common/deps.ts'
 import { run } from './1_checkout-config-branch.ts'
@@ -47,6 +47,7 @@ Deno.test('checkout-config-branch - Successful clone', async () => {
     if (name === 'pr-deploy-app-config-branch') return 'test-branch'
     return ''
   }
+  Deno.env.set('GH_TOKEN', 'a-token')
 
   try {
     await run()
@@ -55,6 +56,7 @@ Deno.test('checkout-config-branch - Successful clone', async () => {
     // Restore original Deno.Command and Deno.remove
     Deno.Command = originalDenoCommand
     Deno.remove = originalDenoRemove
+    Deno.env.delete('GH_TOKEN')
   }
 })
 
@@ -78,6 +80,7 @@ Deno.test('checkout-config-branch - Failed clone', async () => {
     if (name === 'pr-deploy-app-config-branch') return 'test-branch'
     return ''
   }
+  Deno.env.set('GH_TOKEN', 'a-token')
 
   try {
     await run()
@@ -86,5 +89,36 @@ Deno.test('checkout-config-branch - Failed clone', async () => {
     // Restore original Deno.Command and Deno.remove
     Deno.Command = originalDenoCommand
     Deno.remove = originalDenoRemove
+    Deno.env.delete('GH_TOKEN')
   }
+})
+
+Deno.test('checkout-config-branch - No token: nothing is cloned, main is used', async () => {
+  resetMockCore()
+  const originalDenoCommand = Deno.Command
+  let commandsRun = 0
+  Deno.Command = class {
+    constructor() {
+      commandsRun++
+    }
+    output = () => mockCommandOutput
+  } as never
+
+  mockCore.getInput = (name: string) => {
+    if (name === 'app-config-repo') return 'test/repo'
+    if (name === 'pr-deploy-app-config-branch') return 'test-branch'
+    return ''
+  }
+  for (const token of [undefined, ' ']) {
+    if (token === undefined) Deno.env.delete('GH_TOKEN')
+    else Deno.env.set('GH_TOKEN', token)
+    try {
+      await run()
+      assertEquals(mockOutputs['ref'], 'main')
+      assertEquals(commandsRun, 0, 'No git clone without a token')
+    } finally {
+      Deno.env.delete('GH_TOKEN')
+    }
+  }
+  Deno.Command = originalDenoCommand
 })
