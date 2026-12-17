@@ -920,8 +920,11 @@ Deno.test('ci-cd-gitops knows only the GitOps repo: no old-repo deploy, PR envir
   }
   assertEquals((workflow.jobs['deploy-to-static'].steps ?? []).find((step) => step.id === 'static-deploy'), undefined)
   assert(!text.includes('azure-kubernetes-config'), 'ci-cd-gitops.yml still names the old GitOps repo')
-  assert(!/\bold\b/i.test(text), "ci-cd-gitops.yml still speaks of 'old'")
-  assert(!text.includes('WHERE=old') && !text.includes('outputs.route'))
+  // The routing to it: no 'old' answer, no 'route' step or output, and no token for create-build-envs to reach it
+  for (const leftover of ['WHERE=old', "== 'old'", 'id: route', 'outputs.route', 'app-config-repo-token']) {
+    assert(!text.includes(leftover), `ci-cd-gitops.yml still holds '${leftover}'`)
+  }
+  assertEquals(workflow.jobs['create-matrix'].outputs?.['route'], undefined)
 })
 
 Deno.test('ci-cd-gitops needs only jobs, job outputs and steps that exist', async () => {
