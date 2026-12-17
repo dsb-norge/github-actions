@@ -156,12 +156,23 @@ jobs:
         uses: github/codeql-action/init@v4
         with:
           languages: java-kotlin
-          # build-mode: manual (was: none) — see ci-cd-default.yml for the full
-          # rationale, including how build-maven-project keeps the tracer from
-          # failing builds on Kotlin versions CodeQL does not support yet.
+          # build-mode: manual (was: none) — the tracer follows the Maven
+          # build below, which runs on our runners with access to internal
+          # artifacts. none-mode was not an alternative: it never extracted
+          # Kotlin at all, so pure-Kotlin projects failed analysis with "CodeQL
+          # could not process any code written in Java/Kotlin".
+          # The flip side of manual mode is that the tracer injects itself into
+          # kotlinc and refuses Kotlin versions newer than the bundle supports,
+          # which fails the Maven build itself (not this step). build-maven-project
+          # guards against that by disabling Kotlin extraction when needed.
           build-mode: manual
-          # Add the code-quality query suite on top of the security queries —
-          # see ci-cd-default.yml for why this is not `analysis-kinds`.
+          # Add the code-quality query suite (maintainability/reliability — the
+          # SonarQube-type findings) on top of the security queries. Findings
+          # land in code scanning alongside the security results: while GitHub
+          # Code Quality is in preview, only its own default setup may upload
+          # to the Code Quality product (`analysis-kinds: code-quality` is
+          # rejected in custom workflows with "use the queries input with
+          # code-quality instead").
           queries: +code-quality
 
       - name: "🧮 Library: ⚒ Build and analyze with Maven"
@@ -187,7 +198,10 @@ jobs:
         if: |
           ! ( github.event_name == 'pull_request' && github.event.action == 'closed' )
           && matrix.app-vars.application-type == 'maven-library'
-        # See ci-cd-default.yml for rationale.
+        # CodeQL's manual-mode tracer sets LD_PRELOAD via GITHUB_ENV; it
+        # persists for the rest of the job and breaks subsequent Deno steps
+        # that use scoped --allow-run. Clear it so the later actions keep
+        # their tight subprocess allowlists.
         shell: bash
         run: echo "LD_PRELOAD=" >> "$GITHUB_ENV"
 
@@ -196,7 +210,9 @@ jobs:
           ! ( github.event_name == 'pull_request' && github.event.action == 'closed' )
           && matrix.app-vars.application-type == 'maven-library'
           && fromJSON(steps.build-env.outputs.json).coverage-enabled
-        # See ci-cd-default.yml.
+        # JaCoCo report(s) from the Maven build, converted to Cobertura and uploaded to GitHub code
+        # coverage. Skipped inside the action when the build produced no JaCoCo XML report.
+        # Soft rollout: must not fail callers that lack 'code-quality: write'.
         continue-on-error: true
         uses: dsb-norge/github-actions/ci-cd/upload-code-coverage@v4
         with:
@@ -209,7 +225,8 @@ jobs:
           && matrix.app-vars.application-type == 'maven-library'
           && fromJSON(steps.build-env.outputs.json).codeql-enabled
           && fromJSON(steps.build-env.outputs.json).detekt-enabled
-        # See ci-cd-default.yml.
+        # Runs for every library with Kotlin sources, with its own detekt.yml or the DSB default
+        # config. Also gated on 'codeql-enabled' because the findings go to code scanning.
         uses: dsb-norge/github-actions/ci-cd/run-detekt@v4
         with:
           dsb-build-envs: ${{ steps.build-env.outputs.json }}
