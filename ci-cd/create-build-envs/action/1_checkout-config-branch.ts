@@ -14,6 +14,10 @@ import { executeCommand } from 'common/utils/helpers.ts'
  *         * If not, it defaults to the `main` branch and logs this fallback.
  *   - Removes any temporary files created during the clone process.
  *
+ * Without a token (`app-config-repo-token` empty) nothing is cloned and the output is `main`: the config repo is
+ * private, so a clone without one can only fail. The branch serves deploy-to-ephemeral alone, and the callers here
+ * that no longer deploy that way pass no token.
+ *
  * This action ensures that the workflow always works with a valid configuration branch for PR deployments,
  * with proper security using the sanitized GitHub token.
  *
@@ -25,8 +29,13 @@ export async function run() {
     const appConfigRepo = core.getInput('app-config-repo', { required: true })
     const prDeployAppConfigBranch = core.getInput('pr-deploy-app-config-branch')
 
-    core.info("Using GitHub token for application config repo from input 'app-config-repo-token' ...")
     const ghTokenSanitized = ghToken.replace(/ /g, '')
+    if (ghTokenSanitized === '') {
+      core.info(`No token in 'app-config-repo-token': not looking for a config branch in "${appConfigRepo}", using "main".`)
+      core.setOutput('ref', 'main')
+      return
+    }
+    core.info("Using GitHub token for application config repo from input 'app-config-repo-token' ...")
     core.setSecret(ghTokenSanitized)
 
     if (prDeployAppConfigBranch && prDeployAppConfigBranch.trim() !== '') {
