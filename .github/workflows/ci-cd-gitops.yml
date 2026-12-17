@@ -970,7 +970,7 @@ jobs:
           basic-auth-password: ${{ secrets.CLOUD_MONITOR_BASIC_AUTH_PASSWORD }}
 
   bump-new-gitops-repo:
-    name: Bump ${{ matrix.bump.app }} in ${{ matrix.bump.env }} (new GitOps repo)
+    name: Bump ${{ matrix.bump.app }} in ${{ matrix.bump.env }}
     # How a build is deployed to a static env: for each app's env ('bumps' from deploy-to-static, which applies
     # 'static-deploy-skip', the check of the calling branch and the check of the app's directories), a pull request from
     # bump/<app>/<env>, reset to the repo's main, with one commit that changes only apps/<app>/<env>/tag.yaml to the
