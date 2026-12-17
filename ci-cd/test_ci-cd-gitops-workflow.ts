@@ -390,6 +390,78 @@ Deno.test('ci-cd-gitops fails the run on a static environment without its direct
   ])
 })
 
+Deno.test('ci-cd-gitops fails a push or manual run of the default branch on a missing directory before the build, with the same errors', async () => {
+  const workflow = await readWorkflow(gitopsWorkflowPath)
+  const staticDeployStep = getStep(workflow, 'deploy-to-static', 'static-deploy-apps')
+  assert(staticDeployStep.run)
+  // The apps as the caller writes them, for create-matrix, and as create-build-envs hands them to deploy-to-static:
+  // an unset list becomes the workflow's default, and 'static-deploy-skip' a boolean.
+  const apps = [
+    { 'application-name': 'explicit-app', 'static-deploy-environments': 'dev, test' },
+    { 'application-name': 'new-app' },
+    { 'application-name': 'unknown-env-app', 'static-deploy-environments': 'Dev' },
+    { 'application-name': 'list-app', 'static-deploy-environments': ['test'] },
+    { 'application-name': 'skipped-app', 'static-deploy-skip': 'True' },
+    { 'application-name': 'good-app' },
+  ]
+  const missingTest = ['explicit-app', 'new-app', 'skipped-app']
+  const missingDev = ['new-app', 'skipped-app']
+  const expected = [
+    `::error::explicit-app: static environment 'test' has no directory apps/explicit-app/test/ in ${GITOPS_REPOSITORY}. Have it created there, or leave 'test' out of the app's 'static-deploy-environments'.`,
+    `::error::new-app: static environment 'dev' has no directory apps/new-app/dev/ in ${GITOPS_REPOSITORY}. Have it created there, or leave 'dev' out of the app's 'static-deploy-environments'.`,
+    `::error::unknown-env-app: 'Dev' in 'static-deploy-environments' is not an environment of ${GITOPS_REPOSITORY}; use dev, test or prod, separated by commas.`,
+    `::error::list-app: '["test"]' in 'static-deploy-environments' is not an environment of ${GITOPS_REPOSITORY}; use dev, test or prod, separated by commas.`,
+  ]
+  const errorsOf = (stdout: string) => stdout.split('\n').filter((line) => line.startsWith('::error::'))
+  const environment = {
+    PR_ENVIRONMENTS: '',
+    HEAD_REF: '',
+    GITOPS_REPOSITORY,
+    APP_VARS_MATRIX: JSON.stringify({ include: apps.map((app) => ({ 'app-vars': app })) }),
+    STATIC_DEPLOY_ENVIRONMENTS_DEFAULT: 'dev, test',
+  }
+
+  let gitopsEnvs = ''
+  for (const event of [MAIN_PUSH_EVENT, { ...MAIN_PUSH_EVENT, EVENT_NAME: 'workflow_dispatch' }]) {
+    const early = await runStepRaw(await gitopsEnvsStepRun(), { ...environment, ...event }, missingTest, {}, missingDev)
+    assert(!early.success, `A missing directory fails create-matrix on ${event.EVENT_NAME} of the default branch`)
+    assertEquals(errorsOf(early.stdout), expected)
+    gitopsEnvs = getOutput(early.output, 'gitops-envs')
+  }
+  // new-app's test comes from the default list: skipped with a warning, as before, and no error
+  assertEquals(JSON.parse(gitopsEnvs)['new-app'].test, 'skip')
+
+  // Not on a push to another branch, nor on a pull request: deploy-to-static stays the guard there
+  for (const event of [PUSH_EVENT, prEvent()]) {
+    const result = await runStep(await gitopsEnvsStepRun(), { ...environment, ...event }, missingTest, {}, missingDev)
+    assertEquals(errorsOf(result.stdout), [])
+  }
+
+  // deploy-to-static, given the same apps as create-build-envs hands them on, fails with the very same errors
+  const late = await runStepRaw(staticDeployStep.run, {
+    JSON_ARRAY: JSON.stringify(apps.map((app) => ({
+      'static-deploy-environments': 'dev, test',
+      ...app,
+      'static-deploy-skip': String(app['static-deploy-skip'] ?? 'false').toLowerCase() === 'true',
+      'application-version': '1.0.0',
+    }))),
+    GITOPS_ENVS: gitopsEnvs,
+    GITOPS_REPOSITORY,
+    STATIC_DEPLOY_ENVIRONMENTS_DEFAULT: 'dev, test',
+  })
+  assert(!late.success)
+  assertEquals(errorsOf(late.stdout), expected)
+
+  // Nothing to fail on: the default branch's push goes on
+  const fine = await runStep(await gitopsEnvsStepRun(), {
+    ...environment,
+    ...MAIN_PUSH_EVENT,
+    APP_VARS_MATRIX: JSON.stringify({ include: [{ 'app-vars': { 'application-name': 'good-app' } }, { 'app-vars': { 'application-name': 'new-test-app' } }] }),
+  }, ['new-test-app'])
+  assertEquals(errorsOf(fine.stdout), [])
+  assertEquals(JSON.parse(getOutput(fine.output, 'gitops-envs'))['new-test-app'].test, 'skip')
+})
+
 Deno.test('ci-cd-gitops takes every CI/CD App token by the client ID', async () => {
   const text = await Deno.readTextFile(gitopsWorkflowPath)
   const workflow = parseYaml(text) as Workflow
@@ -530,7 +602,7 @@ Deno.test("ci-cd-gitops notes the apps' fields that nothing reads any more in on
   })
   const result = await runStep(
     await gitopsEnvsStepRun(),
-    { PR_ENVIRONMENTS: '', ...MAIN_PUSH_EVENT, HEAD_REF: '', GITOPS_REPOSITORY, APP_VARS_MATRIX: matrix },
+    { PR_ENVIRONMENTS: '', ...MAIN_PUSH_EVENT, HEAD_REF: '', GITOPS_REPOSITORY, APP_VARS_MATRIX: matrix, STATIC_DEPLOY_ENVIRONMENTS_DEFAULT: 'dev, test' },
   )
   const notices = result.stdout.split('\n').filter((line) => line.startsWith('::notice::'))
   assertEquals(notices, [
@@ -556,7 +628,7 @@ Deno.test("ci-cd-gitops notes the apps' fields that nothing reads any more in on
   ) {
     const quiet = await runStep(
       await gitopsEnvsStepRun(),
-      { PR_ENVIRONMENTS: '', ...event, HEAD_REF: 'feature/x', GITOPS_REPOSITORY, APP_VARS_MATRIX: matrix },
+      { PR_ENVIRONMENTS: '', ...event, HEAD_REF: 'feature/x', GITOPS_REPOSITORY, APP_VARS_MATRIX: matrix, STATIC_DEPLOY_ENVIRONMENTS_DEFAULT: 'dev, test' },
     )
     assert(!quiet.stdout.includes('::notice::'), `No notice for ${JSON.stringify(event)}`)
   }
