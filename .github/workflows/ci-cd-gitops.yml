@@ -1,15 +1,13 @@
 name: "DSB Build, push and deploy (GitOps)"
 #
-# ci-cd-gitops.yml: the CI/CD workflow for app repos deploying through the new GitOps repo,
-# dsb-norge/azure-kubernetes-ikt-app-platform-apps-config (laid out apps/<app>/<env>/). It replaced the retired
-# default CI/CD workflow, which deployed through the old GitOps repo (laid out apps/<env>/<app>/). It does what the
-# old workflow did for every env that still lives in the old repo, and the new repo's way for every env
-# that has moved, decided per app and env on each run by whether the new repo has apps/<app>/<env>/ on its
-# default branch (create-matrix, 'route'). So an app repo could switch to this workflow whenever it liked before
-# its env moved, with explicit environment lists unchanged; unlike the old workflow, an omitted list defaults to
-# dev and test. The move of an env is the conversion pull request into the new repo, and no app repo changes that
-# day. Once dev and then prod have moved, the old paths are taken out of this file, and it ends as the new repo's
-# workflow alone. See ci-cd/README.md, "ci-cd-gitops.yml".
+# ci-cd-gitops.yml: the CI/CD workflow for app repos, deploying through the GitOps repo
+# dsb-norge/azure-kubernetes-ikt-app-platform-apps-config, laid out apps/<app>/<env>/. A build of the default branch
+# bumps apps/<app>/<env>/tag.yaml there by pull request, for each of the app's static environments (dev and test unless
+# the app lists its own); a pull request gets its PR environment in dev through the reconciler's pr-environment.yml.
+# On every run, create-matrix ('gitops-envs') asks the GitOps repo which of apps/<app>/dev/, test/ and prod/ exist on
+# its default branch. A static environment the app deploys to without its directory there fails the run, naming the
+# app, the env and the directory; only a test that comes from the default list is skipped with a warning instead.
+# See ci-cd/README.md, "ci-cd-gitops.yml".
 #
 # The job pr-environment-dev calls the reusable workflow
 # dsb-infra/entra-id-terraform-ikt-app-platform-app-registrations/.github/workflows/pr-environment.yml@release,
@@ -34,7 +32,7 @@ name: "DSB Build, push and deploy (GitOps)"
 #     code-quality: write   # required for uploading code coverage (included in write-all)
 #
 # In order to use this workflow a github app must be installed in the calling workflow's organization.
-# The app must at minimum have 'contents: write' permissions in the application config repo(s) of the calling workflow.
+# The app must at minimum have 'contents: write' and 'pull_requests: write' permissions in the GitOps repo.
 #
 # The following variables must available in the github 'vars' context:
 #   - vars.ORG_CICD_APP_CLIENT_ID             <-- app client id from here: https://github.com/organizations/dsb-norge/settings/apps/dsb-norge-cicd-access
@@ -145,9 +143,9 @@ jobs:
       applications-version: ${{ steps.create-matrix.outputs.applications-version }}
       codeql-app-vars-matrix: ${{ steps.codeql-matrix.outputs.app-vars }}
       codeql-has-apps: ${{ steps.codeql-matrix.outputs.has-apps }}
-      route: ${{ steps.route.outputs.route }}
-      pr-environment-dev-apps: ${{ steps.route.outputs.pr-environment-dev-apps }}
-      pr-environment-dev-config-ref: ${{ steps.route.outputs.pr-environment-dev-config-ref }}
+      gitops-envs: ${{ steps.gitops-envs.outputs.gitops-envs }}
+      pr-environment-dev-apps: ${{ steps.gitops-envs.outputs.pr-environment-dev-apps }}
+      pr-environment-dev-config-ref: ${{ steps.gitops-envs.outputs.pr-environment-dev-config-ref }}
     steps:
       - name: Notify Internal Status (ci-cd-started)
         uses: dsb-norge/github-actions/ci-cd/notify-internal-status@v4
@@ -178,7 +176,7 @@ jobs:
         with:
           apps: ${{ inputs.apps }}
 
-      - name: "🔑 Obtain GitHub app installation access token for reading the new GitOps repo"
+      - name: "🔑 Obtain GitHub app installation access token for reading the GitOps repo"
         id: gitops-auth
         uses: dsb-norge/github-actions/get-github-app-installation-token@v4
         with:
@@ -188,17 +186,18 @@ jobs:
           # Scoped down to reading the one repo the next step looks in.
           token-request-body: '{"repositories": ["azure-kubernetes-ikt-app-platform-apps-config"], "permissions": {"contents": "read"}}'
 
-      - name: "🧭 Route: which GitOps repo each app's envs live in"
-        id: route
-        # For each app and each of dev, test and prod: 'new' when the new GitOps repo has
-        # apps/<app>/<env>/ on its default branch, which is where Argo CD reads that app's env once the env
-        # has moved, else 'old'. Every job below that writes to a GitOps repo or deploys a PR environment
-        # takes the branch for its env from 'route'. Any answer from GitHub other than the directory or
-        # "not found" fails the run, rather than quietly writing to the wrong repo.
-        # 'pr-environment-dev-apps': on a pull request, the apps routed 'new' in dev and without
-        # 'pr-deploy-skip: true', for the job pr-environment-dev. Always set, '[]' for none.
+      - name: "🧭 Check: each app's directories in the GitOps repo"
+        id: gitops-envs
+        # For each app and each of dev, test and prod: 'present' when the GitOps repo has apps/<app>/<env>/ on its
+        # default branch, which is where Argo CD reads that app's env, else 'missing'; 'skip' instead of 'missing' for
+        # a test that comes from this workflow's default list (dev, test), with a warning on a push or manual run.
+        # deploy-to-static bumps the envs that are present and fails the run on any other env the app deploys to.
+        # Any answer from GitHub other than the directory or "not found" fails the run, rather than guess.
+        # 'pr-environment-dev-apps': on a pull request, the apps with apps/<app>/dev/ and without 'pr-deploy-skip:
+        # true', for the job pr-environment-dev. Always set, '[]' for none. An app without 'pr-deploy-skip: true' whose
+        # dev is missing gets no PR environment, with a warning.
         # 'pr-environment-dev-config-ref': when there are such apps, the pull request is not closed, its head branch is
-        # in the calling repo (not a fork's) and the new repo has a branch of that name, that name, for the PR
+        # in the calling repo (not a fork's) and the GitOps repo has a branch of that name, that name, for the PR
         # environment's config; else empty, its default branch. A teardown reads no config, so on close nothing is
         # looked up that could fail the run.
         env:
@@ -212,12 +211,12 @@ jobs:
           GITOPS_REPOSITORY: dsb-norge/azure-kubernetes-ikt-app-platform-apps-config
           GH_TOKEN: ${{ steps.gitops-auth.outputs.github-token }}
         run: |
-          # Route: which GitOps repo each app's envs live in
+          # Check: each app's directories in the GitOps repo
           if [[ -n "${PR_ENVIRONMENTS}" ]]; then
             echo "::error::pr-environments: '${PR_ENVIRONMENTS//[[:cntrl:]]/ }': test has no PR environments any more; remove the input 'pr-environments'"
             exit 1
           fi
-          ROUTE='{}'
+          GITOPS_ENVS='{}'
           mapfile -t APPS < <(jq -r '.include[]["app-vars"]."application-name"' <<< "${APP_VARS_MATRIX}")
           for APP in "${APPS[@]}"; do
             # A name the GitOps repo can have a directory for, and nothing that changes the path.
@@ -240,32 +239,38 @@ jobs:
             for ENV in dev test prod; do
               if TYPE="$(gh api "repos/${GITOPS_REPOSITORY}/contents/apps/${APP}/${ENV}" --jq 'type' 2> "${RUNNER_TEMP}/gh-api-error.txt")"; then
                 # The contents of a directory are an array, of a file an object.
-                if [[ "${TYPE}" == "array" ]]; then WHERE=new; else WHERE=old; fi
+                if [[ "${TYPE}" == "array" ]]; then STATE=present; else STATE=missing; fi
               elif grep -q 'HTTP 404' "${RUNNER_TEMP}/gh-api-error.txt"; then
-                WHERE=old
+                STATE=missing
               else
                 cat "${RUNNER_TEMP}/gh-api-error.txt"
                 echo "::error::Could not read apps/${APP}/${ENV}/ in ${GITOPS_REPOSITORY}"
                 exit 1
               fi
-              if [[ "${ENV}" == "test" && "${TEST_IS_DEFAULTED}" == "true" && "${WHERE}" == "old" ]]; then
-                WHERE=skip
+              if [[ "${ENV}" == "test" && "${TEST_IS_DEFAULTED}" == "true" && "${STATE}" == "missing" ]]; then
+                STATE=skip
                 if [[ "${EVENT_NAME}" == "push" || "${EVENT_NAME}" == "workflow_dispatch" ]]; then
                   echo "::warning::${APP}: default static environment 'test' has no apps/${APP}/test/ in ${GITOPS_REPOSITORY}; skipping it. Test will deploy after that directory exists, or set 'static-deploy-environments: dev' to silence this warning."
                 fi
               fi
-              ROUTE="$(jq -c --arg app "${APP}" --arg env "${ENV}" --arg where "${WHERE}" '.[$app][$env] = $where' <<< "${ROUTE}")"
+              GITOPS_ENVS="$(jq -c --arg app "${APP}" --arg env "${ENV}" --arg state "${STATE}" '.[$app][$env] = $state' <<< "${GITOPS_ENVS}")"
             done
-            echo "${APP}: $(jq -r --arg app "${APP}" '.[$app] | to_entries | map(if .value == "skip" then "\(.key) skipped" else "\(.key) in the \(.value) repo" end) | join(", ")' <<< "${ROUTE}")"
+            echo "${APP}: $(jq -r --arg app "${APP}" '.[$app] | to_entries | map(if .value == "skip" then "\(.key) skipped" else "\(.key) \(.value)" end) | join(", ")' <<< "${GITOPS_ENVS}")"
           done
-          echo "route=${ROUTE}" >> "${GITHUB_OUTPUT}"
+          echo "gitops-envs=${GITOPS_ENVS}" >> "${GITHUB_OUTPUT}"
 
           PR_APPS='[]'
           CONFIG_REF=''
           if [[ "${EVENT_NAME}" == "pull_request" ]]; then
-            PR_APPS="$(jq -c --argjson route "${ROUTE}" '[.include[]["app-vars"]
-              | select(."pr-deploy-skip" != true and $route[."application-name"].dev == "new")
+            PR_APPS="$(jq -c --argjson envs "${GITOPS_ENVS}" '[.include[]["app-vars"]
+              | select(."pr-deploy-skip" != true and $envs[."application-name"].dev == "present")
               | {app: ."application-name"}]' <<< "${APP_VARS_MATRIX}")"
+            if [[ "${EVENT_ACTION}" != "closed" ]]; then
+              jq -r --argjson envs "${GITOPS_ENVS}" --arg repo "${GITOPS_REPOSITORY}" '.include[]["app-vars"]
+                | select(."pr-deploy-skip" != true and $envs[."application-name"].dev == "missing")
+                | ."application-name"
+                | "::warning::\(.): no PR environment in dev, as \($repo) has no apps/\(.)/dev/. It gets one once that directory exists, or set '"'"'pr-deploy-skip: true'"'"' to silence this warning."' <<< "${APP_VARS_MATRIX}"
+            fi
           fi
           if [[ "${PR_APPS}" != '[]' ]]; then
             echo "PR environments in dev, through pr-environment.yml: $(jq -r 'map(.app) | join(", ")' <<< "${PR_APPS}")"
@@ -283,7 +288,7 @@ jobs:
           elif [[ "${PR_APPS}" != '[]' && "${HEAD_REPOSITORY}" != "${REPOSITORY}" ]]; then
             echo "The pull request's branch is in another repository: the PR environments in dev read their config from the default branch of ${GITOPS_REPOSITORY}"
           elif [[ "${PR_APPS}" != '[]' ]]; then
-            # The config branch: a branch of the new repo named as the pull request's head branch. A branch name may
+            # The config branch: a branch of the GitOps repo named as the pull request's head branch. A branch name may
             # hold '/', '#' or '%', so it goes into the path URL-encoded. The exact ref is asked for, and the answer
             # must name it.
             BRANCH_IN_PATH="$(jq -rn --arg b "${HEAD_REF}" '$b|@uri')"
@@ -665,32 +670,6 @@ jobs:
           path: ${{ steps.cache-restore.outputs.cache-normalized-path }}
           key: ${{ fromJSON(steps.build-env.outputs.json).github-dependencies-cache-key }}
 
-      - name: "🐙 Deploy: 🌍 to ephemeral PR environment"
-        id: ephemeral-deploy
-        if: |
-          github.event_name == 'pull_request'
-          && github.event.action != 'closed'
-          && github.actor != 'renovate[bot]'
-          && matrix.app-vars['pr-deploy-skip'] != true
-          && fromJSON(needs.create-matrix.outputs.route)[matrix.app-vars.application-name].dev == 'old'
-        # The PR environment in dev as the old workflow deployed it, only while the app's dev lives in the old
-        # GitOps repo ('route'). Once it has moved, the job pr-environment-dev deploys it through pr-environment.yml.
-        uses: dsb-norge/github-actions/ci-cd/deploy-to-ephemeral@v4
-        with:
-          dsb-build-envs: ${{ steps.build-env.outputs.json }}
-
-      - name: "🗑 Teardown: 🌍 of ephemeral PR environment"
-        id: ephemeral-teardown
-        if: |
-          github.event_name == 'pull_request'
-          && github.event.action == 'closed'
-          && fromJSON(needs.create-matrix.outputs.route)[matrix.app-vars.application-name].dev == 'old'
-        # Only while the app's dev lives in the old GitOps repo ('route'), as the deploy above. Once it has moved, the
-        # job pr-environment-dev tears the PR environment down, its credentials with it.
-        uses: dsb-norge/github-actions/ci-cd/teardown-pr-environment@v4
-        with:
-          dsb-build-envs: ${{ steps.build-env.outputs.json }}
-
       - name: "🗑 Prune: 🐳 application docker images from ACR"
         id: prune-images
         if: |
@@ -880,7 +859,7 @@ jobs:
       run:
         shell: bash
     outputs:
-      # The apps' envs that live in the new GitOps repo, for the job bump-new-gitops-repo; '[]' unless deploying is
+      # The apps' envs to bump in the GitOps repo, for the job bump-new-gitops-repo; '[]' unless deploying is
       # allowed from the calling branch.
       bumps: ${{ steps.deploy-static-check.outputs.result == 'true' && steps.static-deploy-apps.outputs.bumps || '[]' }}
     steps:
@@ -905,69 +884,61 @@ jobs:
         with:
           dsb-build-envs-array: ${{ steps.read-build-envs.outputs.json-array }}
 
-      - name: "🧊 Leave out apps with 'static-deploy-skip'"
+      - name: "🧊 List the bumps, leaving out apps with 'static-deploy-skip'"
         id: static-deploy-apps
-        # As in the old workflow, and then routed per env ('route' from create-matrix).
+        # Only when deploying is allowed from the calling branch.
         # An app with 'static-deploy-skip: true' is still built, its image pushed and the commit tagged
         # with its version, but no static environment is bumped to it: each keeps the version it runs.
-        # create-build-envs normalizes the flag to a boolean. When every app is left out, the token and
-        # the deploy below are skipped, so the config repo gets no empty commit.
+        # create-build-envs normalizes the flag to a boolean. Every other app's static environments, its
+        # 'static-deploy-environments' or this workflow's default, are bumped in the GitOps repo by pull request on
+        # bump/<app>/<env>, changing only tag.yaml, in the job bump-new-gitops-repo ('bumps'). Each must have its
+        # directory there ('gitops-envs' from create-matrix): a missing one, or a name that is not dev, test or prod,
+        # fails the run here, before anything is bumped or tagged. A defaulted test without its directory is skipped
+        # ('skip'), as create-matrix warned.
+        if: steps.deploy-static-check.outputs.result == 'true'
         env:
           JSON_ARRAY: ${{ steps.read-build-envs.outputs.json-array }}
-          ROUTE: ${{ needs.create-matrix.outputs.route }}
+          GITOPS_ENVS: ${{ needs.create-matrix.outputs.gitops-envs }}
+          GITOPS_REPOSITORY: dsb-norge/azure-kubernetes-ikt-app-platform-apps-config
         run: |
-          # Leave out apps with 'static-deploy-skip'
+          # List the bumps, leaving out apps with 'static-deploy-skip'
           SKIPPED="$(jq -r '[.[] | select(."static-deploy-skip" == true) | ."application-name"] | join(", ")' <<< "${JSON_ARRAY}")"
           DEPLOY="$(jq -c '[.[] | select(."static-deploy-skip" != true)]' <<< "${JSON_ARRAY}")"
           if [ -n "${SKIPPED}" ]; then
             echo "Left out of the deploy to static environments, 'static-deploy-skip' is set: ${SKIPPED}"
           fi
           echo "Apps to deploy to static environments: $(jq -r 'map(."application-name") | join(", ")' <<< "${DEPLOY}")"
-          # Each app's envs that live in the old GitOps repo keep today's deploy; those in the new repo are left
-          # out here, since a commit to the old repo's apps/<env>/ would reach nothing Argo CD reads. They get the
-          # new repo's way instead, a pull request on bump/<app>/<env> that changes only tag.yaml, in the job
-          # bump-new-gitops-repo ('bumps').
-          BUMPS="$(jq -c --argjson route "${ROUTE}" '
+          # Every app's static environments, each with what create-matrix found for it in the GitOps repo.
+          WANTED="$(jq -c --argjson envs "${GITOPS_ENVS}" '
+            def defaultEnvs: env.STATIC_DEPLOY_ENVIRONMENTS_DEFAULT | split(",") | map(gsub("^\\s+|\\s+$"; ""));
             def envNames:
               if type == "string" then
                 split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))
               elif . == null then
-                env.STATIC_DEPLOY_ENVIRONMENTS_DEFAULT | split(",") | map(gsub("^\\s+|\\s+$"; ""))
+                defaultEnvs
               else
                 [tostring]
               end;
             [.[]
             | ."application-name" as $app
             | ."application-version" as $tag
-            | (."static-deploy-environments" | envNames) as $envs
-            | (($envs
-              | if length == 0 then (env.STATIC_DEPLOY_ENVIRONMENTS_DEFAULT | split(",") | map(gsub("^\\s+|\\s+$"; ""))) else . end)
-              | unique)[]
-            | select($route[$app][.] == "new") | {app: $app, env: ., tag: $tag}]' <<< "${DEPLOY}")"
-          DEPLOY="$(jq -c --argjson route "${ROUTE}" '
-            def envNames:
-              if type == "string" then
-                split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))
-              elif . == null then
-                env.STATIC_DEPLOY_ENVIRONMENTS_DEFAULT | split(",") | map(gsub("^\\s+|\\s+$"; ""))
-              else
-                [tostring]
-              end;
-            map(
-              ."application-name" as $app
-              | (."static-deploy-environments" | envNames) as $envs
-              | (($envs
-                | if length == 0 then (env.STATIC_DEPLOY_ENVIRONMENTS_DEFAULT | split(",") | map(gsub("^\\s+|\\s+$"; ""))) else . end)) as $envs
-              | ."static-deploy-environments" = (($envs
-                  | map(select($route[$app][.] != "new" and $route[$app][.] != "skip"))) | join(","))
-            ) | map(select(."static-deploy-environments" != ""))' <<< "${DEPLOY}")"
-          echo "Apps to deploy to static environments in the old GitOps repo: $(jq -r 'map("\(."application-name") (\(."static-deploy-environments"))") | join(", ")' <<< "${DEPLOY}")"
-          echo "Apps to bump by pull request in the new GitOps repo: $(jq -r 'map("\(.app) in \(.env) to \(.tag)") | join(", ")' <<< "${BUMPS}")"
-          {
-            echo "bumps=${BUMPS}"
-            echo "json-array=${DEPLOY}"
-            echo "has-apps=$(jq 'length > 0' <<< "${DEPLOY}")"
-          } >> "${GITHUB_OUTPUT}"
+            | (."static-deploy-environments" | envNames | if length == 0 then defaultEnvs else . end | unique)[]
+            | {app: $app, env: ., tag: $tag, state: ($envs[$app][.] // "unknown")}]' <<< "${DEPLOY}")"
+          ERRORS="$(jq -r --arg repo "${GITOPS_REPOSITORY}" '.[]
+            | (.app | gsub("[[:cntrl:]]"; " ")) as $app
+            | (.env | gsub("[[:cntrl:]]"; " ")) as $env
+            | if .state == "missing" then
+                "::error::\($app): static environment '"'"'\($env)'"'"' has no directory apps/\($app)/\($env)/ in \($repo). Have it created there, or leave '"'"'\($env)'"'"' out of the app'"'"'s '"'"'static-deploy-environments'"'"'."
+              elif .state == "unknown" then
+                "::error::\($app): '"'"'\($env)'"'"' in '"'"'static-deploy-environments'"'"' is not an environment of \($repo); use dev, test or prod, separated by commas."
+              else empty end' <<< "${WANTED}")"
+          if [[ -n "${ERRORS}" ]]; then
+            echo "${ERRORS}"
+            exit 1
+          fi
+          BUMPS="$(jq -c 'map(select(.state == "present") | {app, env, tag})' <<< "${WANTED}")"
+          echo "Apps to bump by pull request in the GitOps repo: $(jq -r 'map("\(.app) in \(.env) to \(.tag)") | join(", ")' <<< "${BUMPS}")"
+          echo "bumps=${BUMPS}" >> "${GITHUB_OUTPUT}"
 
       - name: Notify Internal Status (app-deploy-started)
         uses: dsb-norge/github-actions/ci-cd/notify-internal-status@v4
@@ -975,23 +946,6 @@ jobs:
           status: started
           step-name: app-deploy-started
           basic-auth-password: ${{ secrets.CLOUD_MONITOR_BASIC_AUTH_PASSWORD }}
-
-      - name: "🔑 Obtain GitHub app installation access token for the CI/CD app"
-        id: auth
-        if: steps.deploy-static-check.outputs.result == 'true' && steps.static-deploy-apps.outputs.has-apps == 'true'
-        uses: dsb-norge/github-actions/get-github-app-installation-token@v4
-        with:
-          github-app-client-id: ${{ vars.ORG_CICD_APP_CLIENT_ID }}
-          github-app-installation-id: ${{ vars.ORG_CICD_APP_INSTALLATION_ID }}
-          github-app-private-key: "${{ secrets.ORG_CICD_APP_PRIVATE_KEY }}"
-
-      - name: "🐙 Deploy: 🌍 apps to static environment(s)"
-        id: static-deploy
-        if: steps.deploy-static-check.outputs.result == 'true' && steps.static-deploy-apps.outputs.has-apps == 'true'
-        uses: dsb-norge/github-actions/ci-cd/deploy-multiple-to-static@v4
-        with:
-          dsb-build-envs-array: ${{ steps.static-deploy-apps.outputs.json-array }}
-          app-config-repo-token: ${{ steps.auth.outputs.github-token }}
 
       - name: "🏷️ Tag current git commit with application version"
         id: version-tag
@@ -1016,15 +970,15 @@ jobs:
 
   bump-new-gitops-repo:
     name: Bump ${{ matrix.bump.app }} in ${{ matrix.bump.env }} (new GitOps repo)
-    # The new GitOps repo's way to deploy a build to a static env: for each app's env that lives there ('bumps' from
-    # deploy-to-static, which applies 'static-deploy-skip' and the check of the calling branch), a pull request from
+    # How a build is deployed to a static env: for each app's env ('bumps' from deploy-to-static, which applies
+    # 'static-deploy-skip', the check of the calling branch and the check of the app's directories), a pull request from
     # bump/<app>/<env>, reset to the repo's main, with one commit that changes only apps/<app>/<env>/tag.yaml to the
     # build's version, force-pushed, opened if none is open and set to merge itself (auto-merge, rebase). A newer
     # build's bump replaces an older one's on the same branch. When main holds the version already, nothing is pushed;
     # an older version than main's or the open bump pull request's changes nothing, and no pull request is closed.
-    # It is the action 'bump' in the step below, the same that makes the new repo's "Bump version" pull requests, so
+    # It is the action 'bump' in the step below, the same that makes the GitOps repo's "Bump version" pull requests, so
     # the repo's checks hold every bump pull request to one shape. It runs as the org's CI/CD App, not GITHUB_TOKEN:
-    # the new repo's required checks don't run on events made with GITHUB_TOKEN. The action needs python3 3.12 or
+    # the GitOps repo's required checks don't run on events made with GITHUB_TOKEN. The action needs python3 3.12 or
     # later and nothing else, which the runner's Ubuntu image has; the token's action needs its deno.
     needs: [deploy-to-static]
     if: needs.deploy-to-static.outputs.bumps != '[]' && needs.deploy-to-static.outputs.bumps != ''
@@ -1034,7 +988,7 @@ jobs:
     permissions: {}
     # One bump of an app's env at a time in a repo, never cancelled half done: each pushes the same branch with a lease
     # and reads its open pull request. A newer run's bump waits for the running one, and replaces an older one still
-    # waiting. It relies, as the old repo's deploy does, on the caller's main builds running one at a time.
+    # waiting. It relies on the caller's main builds running one at a time.
     concurrency:
       group: bump-${{ matrix.bump.app }}-${{ matrix.bump.env }}
       cancel-in-progress: false
@@ -1043,7 +997,7 @@ jobs:
       matrix:
         bump: ${{ fromJSON(needs.deploy-to-static.outputs.bumps) }}
     steps:
-      - name: "🔑 Obtain GitHub app installation access token for the new GitOps repo"
+      - name: "🔑 Obtain GitHub app installation access token for the GitOps repo"
         id: auth
         uses: dsb-norge/github-actions/get-github-app-installation-token@v4
         with:
@@ -1053,7 +1007,7 @@ jobs:
           # Scoped down to the one repo, to push the bump branch and open and auto-merge its pull request.
           token-request-body: '{"repositories": ["azure-kubernetes-ikt-app-platform-apps-config"], "permissions": {"contents": "write", "pull_requests": "write"}}'
 
-      - name: "⬇ Checkout the new GitOps repo's main as the CI/CD app"
+      - name: "⬇ Checkout the GitOps repo's main as the CI/CD app"
         uses: actions/checkout@v6
         with:
           repository: dsb-norge/azure-kubernetes-ikt-app-platform-apps-config
@@ -1100,8 +1054,8 @@ jobs:
     # non-secret build-envs, like deploy-to-static, and lists the images the build-deploy job pushed, once every build
     # succeeded. When the pull request has PR environments in dev, it also runs when some app's build failed, and lists
     # for pr-environment-dev only the apps whose build succeeded, by the markers build-deploy uploads: one app's failed
-    # build leaves out that app alone, as the old PR environment in dev, deployed inside each app's own build job,
-    # does. Without PR environments in dev it runs only when every build succeeded, as it always has.
+    # build leaves out that app alone. Without PR environments in dev it runs only when every build succeeded, as it
+    # always has.
     if: >-
       ! cancelled()
       && github.event_name == 'pull_request' && github.event.action != 'closed'
@@ -1204,14 +1158,14 @@ jobs:
 
   pr-environment-dev:
     name: PR environment in dev
-    # The pull request's environment in dev for the apps whose dev lives in the new GitOps repo (create-matrix,
-    # 'route'), by pr-environment.yml, with the config branch create-matrix found, if any. It deploys after pr-images,
+    # The pull request's environment in dev for the apps with apps/<app>/dev/ in the GitOps repo (create-matrix,
+    # 'gitops-envs'), by pr-environment.yml, with the config branch create-matrix found, if any. It deploys after pr-images,
     # the apps whose build succeeded, with their images: one app's failed build leaves out that app alone, and when no
     # app built, the job doesn't run. On close it tears down every listed app, whatever the builds, as it reads the
     # event itself. It names its own env,
     # identities and runner, and is called at release, the only ref dev's identities trust. Pull requests opened by
     # the two bots get none, whoever pushes to or closes them. An app that leaves the list while its pull request is
-    # open (it gains 'pr-deploy-skip: true', or leaves 'apps') is not torn down here on close: the new GitOps repo's
+    # open (it gains 'pr-deploy-skip: true', or leaves 'apps') is not torn down here on close: the GitOps repo's
     # nightly sweep removes the PR environments of closed pull requests by what each one records.
     # This job's 'uses', 'with', 'secrets' and 'permissions' are a contract with pr-environment.yml: the reconciler
     # repo's CI holds this call to that file at every released major tag (vN) of this repo, and fails when a

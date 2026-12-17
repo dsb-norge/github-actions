@@ -17,6 +17,7 @@ interface WorkflowJob {
   secrets?: unknown
   permissions?: Record<string, string>
   with?: Record<string, unknown>
+  outputs?: Record<string, string>
 }
 
 interface Workflow {
@@ -55,7 +56,7 @@ function getStep(workflow: Workflow, jobName: string, stepId: string): WorkflowS
 // failed request. A branch not in it is not found. A request for a run's artifacts prints the names in the env's
 // FAKE_ARTIFACTS, one per line, as 'gh api --jq .artifacts[].name' does; with FAKE_ARTIFACTS_FAIL, an answer such as
 // 'HTTP 502', it fails, the first FAKE_ARTIFACTS_FAIL_TIMES times if set, else every time. Any
-// other request is a directory of the new GitOps repo, but for test of the apps in missingTestApps and for dev of
+// other request is a directory of the GitOps repo, but for test of the apps in missingTestApps and for dev of
 // those in missingDevApps.
 async function runStepRaw(
   run: string,
@@ -163,7 +164,7 @@ function getOutput(output: string, name: string): string {
   return line.slice(prefix.length)
 }
 
-// The route step's env from the event, as the workflow sets it: a push, and a pull request opened from a branch of
+// The gitops-envs step's env from the event, as the workflow sets it: a push, and a pull request opened from a branch of
 // the calling repo, given an action.
 const PUSH_EVENT = { EVENT_NAME: 'push', EVENT_ACTION: '', HEAD_REPOSITORY: '', REPOSITORY: 'dsb-norge/some-app' }
 const prEvent = (action = 'synchronize') => ({
@@ -172,6 +173,15 @@ const prEvent = (action = 'synchronize') => ({
   HEAD_REPOSITORY: 'dsb-norge/some-app',
   REPOSITORY: 'dsb-norge/some-app',
 })
+
+const GITOPS_REPOSITORY = 'dsb-norge/azure-kubernetes-ikt-app-platform-apps-config'
+
+async function gitopsEnvsStepRun(): Promise<string> {
+  const workflow = await readWorkflow(gitopsWorkflowPath)
+  const run = getStep(workflow, 'create-matrix', 'gitops-envs').run
+  assert(run)
+  return run
+}
 
 Deno.test('ci-cd-gitops workflow sets its own static environments default', async () => {
   const gitopsWorkflow = await readWorkflow(gitopsWorkflowPath)
@@ -185,13 +195,9 @@ Deno.test('ci-cd-gitops workflow sets its own static environments default', asyn
   assertEquals(action.inputs['static-deploy-environments'].default, 'dev')
 })
 
-Deno.test('ci-cd-gitops routing skips only defaulted test without a new-repo directory', async () => {
-  const workflow = await readWorkflow(gitopsWorkflowPath)
-  const routeStep = getStep(workflow, 'create-matrix', 'route')
-  assert(routeStep.run)
-
+Deno.test('ci-cd-gitops marks every missing directory, and skips only defaulted test', async () => {
   const result = await runStep(
-    routeStep.run,
+    await gitopsEnvsStepRun(),
     {
       PR_ENVIRONMENTS: '',
       ...PUSH_EVENT,
@@ -210,12 +216,14 @@ Deno.test('ci-cd-gitops routing skips only defaulted test without a new-repo dir
     ['unset-app', 'whitespace-app', 'explicit-app', 'skipped-app', 'list-app'],
   )
 
-  const route = JSON.parse(getOutput(result.output, 'route'))
-  assertEquals(route['unset-app'].test, 'skip')
-  assertEquals(route['whitespace-app'].test, 'skip')
-  assertEquals(route['explicit-app'].test, 'old')
-  assertEquals(route['skipped-app'].test, 'old')
-  assertEquals(route['list-app'].test, 'old')
+  const gitopsEnvs = JSON.parse(getOutput(result.output, 'gitops-envs'))
+  assertEquals(gitopsEnvs['unset-app'], { dev: 'present', test: 'skip', prod: 'present' })
+  assertEquals(gitopsEnvs['whitespace-app'].test, 'skip')
+  assertEquals(gitopsEnvs['explicit-app'].test, 'missing')
+  assertEquals(gitopsEnvs['skipped-app'].test, 'missing')
+  assertEquals(gitopsEnvs['list-app'].test, 'missing')
+  assertStringIncludes(result.stdout, 'explicit-app: dev present, test missing, prod present\n')
+  assertStringIncludes(result.stdout, 'unset-app: dev present, test skipped, prod present\n')
   assertStringIncludes(result.stdout, "::warning::unset-app: default static environment 'test'")
   assertStringIncludes(result.stdout, "::warning::whitespace-app: default static environment 'test'")
   assertStringIncludes(result.stdout, 'Test will deploy after that directory exists')
@@ -225,13 +233,9 @@ Deno.test('ci-cd-gitops routing skips only defaulted test without a new-repo dir
   assert(!result.stdout.includes('::warning::list-app:'))
 })
 
-Deno.test('ci-cd-gitops routing does not warn for pull requests', async () => {
-  const workflow = await readWorkflow(gitopsWorkflowPath)
-  const routeStep = getStep(workflow, 'create-matrix', 'route')
-  assert(routeStep.run)
-
+Deno.test('ci-cd-gitops does not warn about defaulted test for pull requests', async () => {
   const result = await runStep(
-    routeStep.run,
+    await gitopsEnvsStepRun(),
     {
       PR_ENVIRONMENTS: '',
       ...prEvent(),
@@ -244,18 +248,16 @@ Deno.test('ci-cd-gitops routing does not warn for pull requests', async () => {
     ['pr-app'],
   )
 
-  assertEquals(JSON.parse(getOutput(result.output, 'route'))['pr-app'].test, 'skip')
+  assertEquals(JSON.parse(getOutput(result.output, 'gitops-envs'))['pr-app'].test, 'skip')
   assert(!result.stdout.includes('::warning::'))
 })
 
-Deno.test('ci-cd-gitops bumps defaulted test when its new-repo directory exists', async () => {
+Deno.test('ci-cd-gitops bumps defaulted test when its directory exists', async () => {
   const workflow = await readWorkflow(gitopsWorkflowPath)
-  const routeStep = getStep(workflow, 'create-matrix', 'route')
   const staticDeployStep = getStep(workflow, 'deploy-to-static', 'static-deploy-apps')
-  assert(routeStep.run)
   assert(staticDeployStep.run)
 
-  const routeResult = await runStep(routeStep.run, {
+  const envsResult = await runStep(await gitopsEnvsStepRun(), {
     PR_ENVIRONMENTS: '',
     ...PUSH_EVENT,
     HEAD_REF: '',
@@ -264,9 +266,9 @@ Deno.test('ci-cd-gitops bumps defaulted test when its new-repo directory exists'
       include: [{ 'app-vars': { 'application-name': 'new-test-app' } }],
     }),
   })
-  const route = getOutput(routeResult.output, 'route')
-  assertEquals(JSON.parse(route)['new-test-app'].test, 'new')
-  assert(!routeResult.stdout.includes('::warning::'))
+  const gitopsEnvs = getOutput(envsResult.output, 'gitops-envs')
+  assertEquals(JSON.parse(gitopsEnvs)['new-test-app'].test, 'present')
+  assert(!envsResult.stdout.includes('::warning::'))
 
   const deployResult = await runStep(staticDeployStep.run, {
     JSON_ARRAY: JSON.stringify([
@@ -277,7 +279,8 @@ Deno.test('ci-cd-gitops bumps defaulted test when its new-repo directory exists'
         'static-deploy-skip': false,
       },
     ]),
-    ROUTE: route,
+    GITOPS_ENVS: gitopsEnvs,
+    GITOPS_REPOSITORY,
     STATIC_DEPLOY_ENVIRONMENTS_DEFAULT: 'dev, test',
   })
   assertEquals(JSON.parse(getOutput(deployResult.output, 'bumps')), [
@@ -286,10 +289,12 @@ Deno.test('ci-cd-gitops bumps defaulted test when its new-repo directory exists'
   ])
 })
 
-Deno.test('ci-cd-gitops static routing keeps explicit test and lets skip win', async () => {
+Deno.test('ci-cd-gitops bumps every static environment with its directory, skips defaulted test, and lets skip win', async () => {
   const workflow = await readWorkflow(gitopsWorkflowPath)
-  const staticDeployStep = getStep(workflow, 'deploy-to-static', 'static-deploy-apps')
+  const staticDeployStep = getStep(workflow, 'deploy-to-static', 'static-deploy-apps') as WorkflowStep & { if?: string }
   assert(staticDeployStep.run)
+  // Only when deploying is allowed from the calling branch, so a run that deploys nothing fails on no directory.
+  assertEquals(staticDeployStep.if, "steps.deploy-static-check.outputs.result == 'true'")
 
   const result = await runStep(staticDeployStep.run, {
     JSON_ARRAY: JSON.stringify([
@@ -302,7 +307,7 @@ Deno.test('ci-cd-gitops static routing keeps explicit test and lets skip win', a
       {
         'application-name': 'explicit-app',
         'application-version': '1.0.1',
-        'static-deploy-environments': 'test',
+        'static-deploy-environments': 'test, prod, test',
         'static-deploy-skip': false,
       },
       {
@@ -314,71 +319,77 @@ Deno.test('ci-cd-gitops static routing keeps explicit test and lets skip win', a
       {
         'application-name': 'skipped-app',
         'application-version': '1.0.3',
-        'static-deploy-environments': 'dev, test',
+        'static-deploy-environments': 'dev, test, nowhere',
         'static-deploy-skip': true,
       },
-      {
-        'application-name': 'unknown-env-app',
-        'application-version': '1.0.4',
-        'static-deploy-environments': 'dev test',
-        'static-deploy-skip': false,
-      },
-      {
-        'application-name': 'case-unknown-env-app',
-        'application-version': '1.0.5',
-        'static-deploy-environments': 'Dev',
-        'static-deploy-skip': false,
-      },
     ]),
-    ROUTE: JSON.stringify({
-      'default-app': { dev: 'new', test: 'skip', prod: 'old' },
-      'explicit-app': { dev: 'new', test: 'old', prod: 'old' },
-      'whitespace-app': { dev: 'old', test: 'skip', prod: 'old' },
-      'skipped-app': { dev: 'new', test: 'new', prod: 'new' },
-      'unknown-env-app': { dev: 'old', test: 'old', prod: 'old' },
-      'case-unknown-env-app': { dev: 'old', test: 'old', prod: 'old' },
+    GITOPS_ENVS: JSON.stringify({
+      'default-app': { dev: 'present', test: 'skip', prod: 'missing' },
+      'explicit-app': { dev: 'missing', test: 'present', prod: 'present' },
+      'whitespace-app': { dev: 'present', test: 'present', prod: 'missing' },
+      'skipped-app': { dev: 'missing', test: 'missing', prod: 'missing' },
     }),
+    GITOPS_REPOSITORY,
     STATIC_DEPLOY_ENVIRONMENTS_DEFAULT: 'dev, test',
   })
 
   assertEquals(JSON.parse(getOutput(result.output, 'bumps')), [
     { app: 'default-app', env: 'dev', tag: '1.0.0' },
+    { app: 'explicit-app', env: 'prod', tag: '1.0.1' },
+    { app: 'explicit-app', env: 'test', tag: '1.0.1' },
+    { app: 'whitespace-app', env: 'dev', tag: '1.0.2' },
+    { app: 'whitespace-app', env: 'test', tag: '1.0.2' },
   ])
-  assertEquals(JSON.parse(getOutput(result.output, 'json-array')), [
-    {
-      'application-name': 'explicit-app',
-      'application-version': '1.0.1',
-      'static-deploy-environments': 'test',
-      'static-deploy-skip': false,
-    },
-    {
-      'application-name': 'whitespace-app',
-      'application-version': '1.0.2',
-      'static-deploy-environments': 'dev',
-      'static-deploy-skip': false,
-    },
-    {
-      'application-name': 'unknown-env-app',
-      'application-version': '1.0.4',
-      'static-deploy-environments': 'dev test',
-      'static-deploy-skip': false,
-    },
-    {
-      'application-name': 'case-unknown-env-app',
-      'application-version': '1.0.5',
-      'static-deploy-environments': 'Dev',
-      'static-deploy-skip': false,
-    },
-  ])
-  assert(!getOutput(result.output, 'json-array').includes('skipped-app'))
+  assert(!result.output.includes('json-array='), 'Nothing is left for a commit to another repo')
+  assert(!result.stdout.includes('::error::'))
   assertStringIncludes(result.stdout, "Left out of the deploy to static environments, 'static-deploy-skip' is set: skipped-app")
+})
+
+Deno.test('ci-cd-gitops fails the run on a static environment without its directory, naming the app, the env and the directory', async () => {
+  const workflow = await readWorkflow(gitopsWorkflowPath)
+  const staticDeployStep = getStep(workflow, 'deploy-to-static', 'static-deploy-apps')
+  assert(staticDeployStep.run)
+
+  const result = await runStepRaw(staticDeployStep.run, {
+    JSON_ARRAY: JSON.stringify([
+      // An explicit env, and the default dev: neither is skipped when its directory is missing
+      { 'application-name': 'explicit-app', 'application-version': '1.0.1', 'static-deploy-environments': 'dev, prod', 'static-deploy-skip': false },
+      { 'application-name': 'new-app', 'application-version': '1.0.2', 'static-deploy-environments': 'dev, test', 'static-deploy-skip': false },
+      // Names that are no env of the GitOps repo
+      { 'application-name': 'unknown-env-app', 'application-version': '1.0.4', 'static-deploy-environments': 'dev test', 'static-deploy-skip': false },
+      { 'application-name': 'case-unknown-env-app', 'application-version': '1.0.5', 'static-deploy-environments': 'Dev', 'static-deploy-skip': false },
+      // Fine on its own, but nothing is bumped while another app fails
+      { 'application-name': 'good-app', 'application-version': '1.0.6', 'static-deploy-environments': 'dev', 'static-deploy-skip': false },
+    ]),
+    GITOPS_ENVS: JSON.stringify({
+      'explicit-app': { dev: 'present', test: 'present', prod: 'missing' },
+      'new-app': { dev: 'missing', test: 'skip', prod: 'missing' },
+      'unknown-env-app': { dev: 'present', test: 'present', prod: 'present' },
+      'case-unknown-env-app': { dev: 'present', test: 'present', prod: 'present' },
+      'good-app': { dev: 'present', test: 'present', prod: 'present' },
+    }),
+    GITOPS_REPOSITORY,
+    STATIC_DEPLOY_ENVIRONMENTS_DEFAULT: 'dev, test',
+  })
+
+  assert(!result.success, 'A missing directory fails the step')
+  assert(!result.output.includes('bumps='), 'Nothing is bumped when any directory is missing')
+  const errors = result.stdout.split('\n').filter((line) => line.startsWith('::error::'))
+  assertEquals(errors, [
+    `::error::explicit-app: static environment 'prod' has no directory apps/explicit-app/prod/ in ${GITOPS_REPOSITORY}. Have it created there, or leave 'prod' out of the app's 'static-deploy-environments'.`,
+    `::error::new-app: static environment 'dev' has no directory apps/new-app/dev/ in ${GITOPS_REPOSITORY}. Have it created there, or leave 'dev' out of the app's 'static-deploy-environments'.`,
+    `::error::unknown-env-app: 'dev test' in 'static-deploy-environments' is not an environment of ${GITOPS_REPOSITORY}; use dev, test or prod, separated by commas.`,
+    `::error::case-unknown-env-app: 'Dev' in 'static-deploy-environments' is not an environment of ${GITOPS_REPOSITORY}; use dev, test or prod, separated by commas.`,
+  ])
 })
 
 Deno.test('ci-cd-gitops takes every CI/CD App token by the client ID', async () => {
   const text = await Deno.readTextFile(gitopsWorkflowPath)
   const workflow = parseYaml(text) as Workflow
   const tokenSteps = Object.values(workflow.jobs).flatMap((job) => job.steps ?? []).filter((step) => step.uses?.startsWith('dsb-norge/github-actions/get-github-app-installation-token@'))
-  assertEquals(tokenSteps.length, 5)
+  // create-matrix reads the GitOps repo, build-deploy and codeql pass a token to create-build-envs, and
+  // bump-new-gitops-repo writes the GitOps repo.
+  assertEquals(tokenSteps.length, 4)
   for (const step of tokenSteps) {
     assertEquals(step.with?.['github-app-client-id'], '${{ vars.ORG_CICD_APP_CLIENT_ID }}')
     assertEquals(step.with?.['github-app-id'], undefined)
@@ -388,7 +399,6 @@ Deno.test('ci-cd-gitops takes every CI/CD App token by the client ID', async () 
   assertStringIncludes(text, '#   - vars.ORG_CICD_APP_CLIENT_ID ')
 })
 
-const GITOPS_REPOSITORY = 'dsb-norge/azure-kubernetes-ikt-app-platform-apps-config'
 // dev-app and helm-app: dev in the new repo; skip-app: too, but with 'pr-deploy-skip: true'.
 const DEV_PR_MATRIX = JSON.stringify({
   include: [
@@ -398,16 +408,9 @@ const DEV_PR_MATRIX = JSON.stringify({
   ],
 })
 
-async function routeStepRun(): Promise<string> {
-  const workflow = await readWorkflow(gitopsWorkflowPath)
-  const run = getStep(workflow, 'create-matrix', 'route').run
-  assert(run)
-  return run
-}
-
 Deno.test('ci-cd-gitops lists the apps whose PR environments run in dev, and their config branch', async () => {
   const result = await runStep(
-    await routeStepRun(),
+    await gitopsEnvsStepRun(),
     { PR_ENVIRONMENTS: '', ...prEvent(), HEAD_REF: 'feature/a#1%', GITOPS_REPOSITORY, APP_VARS_MATRIX: DEV_PR_MATRIX },
     [],
     { 'feature%2Fa%231%25': 'refs/heads/feature/a#1%' },
@@ -425,7 +428,7 @@ Deno.test('ci-cd-gitops lists the apps whose PR environments run in dev, and the
 
 Deno.test('ci-cd-gitops leaves the config ref empty when the new repo has no branch of the pull request', async () => {
   const result = await runStep(
-    await routeStepRun(),
+    await gitopsEnvsStepRun(),
     { PR_ENVIRONMENTS: '', ...prEvent(), HEAD_REF: 'feature/none', GITOPS_REPOSITORY, APP_VARS_MATRIX: DEV_PR_MATRIX },
   )
 
@@ -437,7 +440,7 @@ Deno.test('ci-cd-gitops leaves the config ref empty when the new repo has no bra
 Deno.test('ci-cd-gitops fails the run on any other answer about the config branch', async () => {
   for (const answer of ['HTTP 500', 'refs/heads/feature/other']) {
     const result = await runStepRaw(
-      await routeStepRun(),
+      await gitopsEnvsStepRun(),
       { PR_ENVIRONMENTS: '', ...prEvent(), HEAD_REF: 'feature/x', GITOPS_REPOSITORY, APP_VARS_MATRIX: DEV_PR_MATRIX },
       [],
       { 'feature%2Fx': answer },
@@ -450,7 +453,7 @@ Deno.test('ci-cd-gitops fails the run on any other answer about the config branc
 
 Deno.test('ci-cd-gitops lists no PR environment in dev, and asks for no branch, outside pull requests or without apps', async () => {
   const push = await runStep(
-    await routeStepRun(),
+    await gitopsEnvsStepRun(),
     { PR_ENVIRONMENTS: '', ...PUSH_EVENT, HEAD_REF: '', GITOPS_REPOSITORY, APP_VARS_MATRIX: DEV_PR_MATRIX },
   )
   assertEquals(getOutput(push.output, 'pr-environment-dev-apps'), '[]')
@@ -458,7 +461,7 @@ Deno.test('ci-cd-gitops lists no PR environment in dev, and asks for no branch, 
   assertEquals(push.ghCalls.filter((call) => call.includes('/git/ref/')), [])
 
   const onlySkipped = await runStep(
-    await routeStepRun(),
+    await gitopsEnvsStepRun(),
     {
       PR_ENVIRONMENTS: '',
       ...prEvent(),
@@ -473,7 +476,7 @@ Deno.test('ci-cd-gitops lists no PR environment in dev, and asks for no branch, 
 
 Deno.test('ci-cd-gitops lists the PR environments in dev on close, and looks up no config branch', async () => {
   const result = await runStep(
-    await routeStepRun(),
+    await gitopsEnvsStepRun(),
     { PR_ENVIRONMENTS: '', ...prEvent('closed'), HEAD_REF: 'feature/x', GITOPS_REPOSITORY, APP_VARS_MATRIX: DEV_PR_MATRIX },
     [],
     // An answer that would fail the run, were the branch asked for
@@ -488,7 +491,7 @@ Deno.test('ci-cd-gitops lists the PR environments in dev on close, and looks up 
 Deno.test("ci-cd-gitops reads a fork's PR environments' config from the default branch, looking up no branch", async () => {
   for (const headRepository of ['someone/some-app', '']) {
     const result = await runStep(
-      await routeStepRun(),
+      await gitopsEnvsStepRun(),
       {
         PR_ENVIRONMENTS: '',
         ...prEvent(),
@@ -509,7 +512,7 @@ Deno.test("ci-cd-gitops reads a fork's PR environments' config from the default 
 
 Deno.test("ci-cd-gitops logs an app's config branch and comment text as ignored by its PR environment in dev", async () => {
   const result = await runStep(
-    await routeStepRun(),
+    await gitopsEnvsStepRun(),
     {
       PR_ENVIRONMENTS: '',
       ...prEvent(),
@@ -529,29 +532,59 @@ Deno.test("ci-cd-gitops logs an app's config branch and comment text as ignored 
   assert(!result.stdout.includes('pr-deploy-additional-helm-values'))
 })
 
-Deno.test('ci-cd-gitops lists no PR environment in dev for an app whose dev lives in the old repo', async () => {
+Deno.test('ci-cd-gitops lists no PR environment in dev for an app without apps/<app>/dev/, and warns', async () => {
+  const matrix = JSON.stringify({
+    include: [
+      { 'app-vars': { 'application-name': 'no-dev-app' } },
+      { 'app-vars': { 'application-name': 'quiet-app', 'pr-deploy-skip': true } },
+    ],
+  })
   const result = await runStep(
-    await routeStepRun(),
-    {
-      PR_ENVIRONMENTS: '',
-      ...prEvent(),
-      HEAD_REF: 'feature/x',
-      GITOPS_REPOSITORY,
-      APP_VARS_MATRIX: JSON.stringify({ include: [{ 'app-vars': { 'application-name': 'old-app' } }] }),
-    },
+    await gitopsEnvsStepRun(),
+    { PR_ENVIRONMENTS: '', ...prEvent(), HEAD_REF: 'feature/x', GITOPS_REPOSITORY, APP_VARS_MATRIX: matrix },
     [],
     {},
-    ['old-app'],
+    ['no-dev-app', 'quiet-app'],
   )
-  assertEquals(JSON.parse(getOutput(result.output, 'route'))['old-app'], { dev: 'old', test: 'new', prod: 'new' })
+  assertEquals(JSON.parse(getOutput(result.output, 'gitops-envs'))['no-dev-app'], { dev: 'missing', test: 'present', prod: 'present' })
   assertEquals(getOutput(result.output, 'pr-environment-dev-apps'), '[]')
   assertEquals(result.ghCalls.filter((call) => call.includes('/git/ref/')), [])
+  const warnings = result.stdout.split('\n').filter((line) => line.startsWith('::warning::'))
+  // Not for an app with 'pr-deploy-skip: true', which asked for none
+  assertEquals(warnings, [
+    `::warning::no-dev-app: no PR environment in dev, as ${GITOPS_REPOSITORY} has no apps/no-dev-app/dev/. It gets one once that directory exists, or set 'pr-deploy-skip: true' to silence this warning.`,
+  ])
+
+  // On close, and outside pull requests, nothing is deployed, so nothing is warned about
+  for (const event of [prEvent('closed'), PUSH_EVENT]) {
+    const quiet = await runStep(
+      await gitopsEnvsStepRun(),
+      { PR_ENVIRONMENTS: '', ...event, HEAD_REF: 'feature/x', GITOPS_REPOSITORY, APP_VARS_MATRIX: matrix },
+      [],
+      {},
+      ['no-dev-app', 'quiet-app'],
+    )
+    assertEquals(getOutput(quiet.output, 'pr-environment-dev-apps'), '[]')
+    assert(!quiet.stdout.includes('::warning::'))
+  }
+})
+
+Deno.test('ci-cd-gitops fails the run on any other answer about an app directory', async () => {
+  const run = await gitopsEnvsStepRun()
+  const result = await runStepRaw(
+    // A fake gh that answers every directory request with a server error
+    `gh() { echo "gh: Server Error (HTTP 502)" >&2; return 1; }\n${run}`,
+    { PR_ENVIRONMENTS: '', ...PUSH_EVENT, HEAD_REF: '', GITOPS_REPOSITORY, APP_VARS_MATRIX: JSON.stringify({ include: [{ 'app-vars': { 'application-name': 'some-app' } }] }) },
+  )
+  assert(!result.success)
+  assertStringIncludes(result.stdout, `::error::Could not read apps/some-app/dev/ in ${GITOPS_REPOSITORY}`)
+  assert(!result.output.includes('gitops-envs='))
 })
 
 Deno.test('ci-cd-gitops fails a run that still passes pr-environments', async () => {
   for (const value of ['test', 'dev']) {
     const result = await runStepRaw(
-      await routeStepRun(),
+      await gitopsEnvsStepRun(),
       { PR_ENVIRONMENTS: value, ...prEvent(), HEAD_REF: 'feature/x', GITOPS_REPOSITORY, APP_VARS_MATRIX: DEV_PR_MATRIX },
     )
     assert(!result.success)
@@ -601,12 +634,12 @@ Deno.test('ci-cd-gitops cuts the PR environments in dev to the apps whose build 
   const run = getStep(workflow, 'pr-images', 'pr-images').run
   assert(run)
   const allBuilt = await runStep(run, {
-    JSON_ARRAY: JSON.stringify([prImage('dev-app'), prImage('old-app')]),
+    JSON_ARRAY: JSON.stringify([prImage('dev-app'), prImage('other-app')]),
     BUILD_RESULT: 'success',
     BUILT_APPS: JSON.stringify(['dev-app']),
     PR_ENVIRONMENT_APPS: JSON.stringify([{ app: 'dev-app' }]),
   })
-  assertEquals(Object.keys(JSON.parse(getOutput(allBuilt.output, 'json'))), ['dev-app', 'old-app'])
+  assertEquals(Object.keys(JSON.parse(getOutput(allBuilt.output, 'json'))), ['dev-app', 'other-app'])
   assertEquals(JSON.parse(getOutput(allBuilt.output, 'pr-environment-apps')), [{ app: 'dev-app' }])
   assertEquals(JSON.parse(getOutput(allBuilt.output, 'pr-environment-json')), {
     'dev-app': { image: 'acr.example/repo/dev-app-pr-7', tag: 'pr-7-1' },
@@ -617,7 +650,7 @@ Deno.test('ci-cd-gitops cuts the PR environments in dev to the apps whose build 
   // changes that built (unchanged-app) is deployed with the image its config names, so it has no image here. The
   // output pr-images stays empty, as when the job didn't run.
   const oneFailed = await runStep(run, {
-    JSON_ARRAY: JSON.stringify([prImage('dev-app'), prImage('failed-app'), prImage('old-app'), prImage('unchanged-app', false)]),
+    JSON_ARRAY: JSON.stringify([prImage('dev-app'), prImage('failed-app'), prImage('other-app'), prImage('unchanged-app', false)]),
     BUILD_RESULT: 'failure',
     BUILT_APPS: JSON.stringify(['dev-app', 'unchanged-app']),
     PR_ENVIRONMENT_APPS: JSON.stringify([{ app: 'dev-app' }, { app: 'failed-app' }, { app: 'unchanged-app' }]),
@@ -760,14 +793,48 @@ Deno.test('ci-cd-gitops calls pr-environment.yml for dev, and for test no more',
   assert(!conclusion.includes('pr-environment-test'))
 })
 
-Deno.test('ci-cd-gitops deploys and tears down the old PR environment only while dev lives in the old repo', async () => {
-  const workflow = await readWorkflow(gitopsWorkflowPath)
-  const route = "fromJSON(needs.create-matrix.outputs.route)[matrix.app-vars.application-name].dev == 'old'"
-  for (const stepId of ['ephemeral-deploy', 'ephemeral-teardown']) {
-    const step = getStep(workflow, 'build-deploy', stepId) as WorkflowStep & { if?: string }
-    assert(step.if, `Expected a condition on '${stepId}'`)
-    assertStringIncludes(step.if, route)
+Deno.test('ci-cd-gitops knows only the GitOps repo: no old-repo deploy, PR environment or fallback', async () => {
+  const text = await Deno.readTextFile(gitopsWorkflowPath)
+  const workflow = parseYaml(text) as Workflow
+  const uses = Object.values(workflow.jobs).flatMap((job) => (job.steps ?? []).map((step) => step.uses ?? ''))
+  for (const action of ['deploy-to-ephemeral', 'teardown-pr-environment', 'deploy-multiple-to-static@', 'deploy-to-static@']) {
+    assert(!uses.some((use) => use.includes(`/ci-cd/${action}`)), `ci-cd-gitops.yml still uses ${action}`)
   }
-  const teardown = getStep(workflow, 'build-deploy', 'ephemeral-teardown') as WorkflowStep & { if?: string }
-  assertStringIncludes(teardown.if ?? '', "github.event.action == 'closed'")
+  for (const stepId of ['ephemeral-deploy', 'ephemeral-teardown']) {
+    assert(!(workflow.jobs['build-deploy'].steps ?? []).some((step) => step.id === stepId), `build-deploy still has '${stepId}'`)
+  }
+  assertEquals((workflow.jobs['deploy-to-static'].steps ?? []).find((step) => step.id === 'static-deploy'), undefined)
+  assert(!text.includes('azure-kubernetes-config'), 'ci-cd-gitops.yml still names the old GitOps repo')
+  assert(!/\bold\b/i.test(text), "ci-cd-gitops.yml still speaks of 'old'")
+  assert(!text.includes('WHERE=old') && !text.includes('outputs.route'))
+})
+
+Deno.test('ci-cd-gitops needs only jobs, job outputs and steps that exist', async () => {
+  const workflow = await readWorkflow(gitopsWorkflowPath)
+  for (const [jobName, job] of Object.entries(workflow.jobs)) {
+    const needs = typeof job.needs === 'string' ? [job.needs] : job.needs ?? []
+    for (const need of needs) {
+      assert(workflow.jobs[need], `${jobName} needs '${need}', which is no job`)
+    }
+    const text = JSON.stringify(job)
+    for (const [, need, rest] of text.matchAll(/needs\.([a-z0-9-]+)\.([a-z]+(?:\.[a-z0-9-]+)?)/g)) {
+      assert(needs.includes(need), `${jobName} reads needs.${need}, which it does not need`)
+      if (rest.startsWith('outputs.')) {
+        const output = rest.slice('outputs.'.length)
+        assert(workflow.jobs[need].outputs?.[output] !== undefined, `${jobName} reads needs.${need}.outputs.${output}, which ${need} does not output`)
+      }
+    }
+    const stepIds = (job.steps ?? []).map((step) => step.id)
+    for (const [, stepId] of text.matchAll(/steps\.([a-z0-9-]+)\.(?:outputs|outcome|conclusion)/g)) {
+      assert(stepIds.includes(stepId), `${jobName} reads steps.${stepId}, which is no step of it`)
+    }
+  }
+  // Every job but the gate counts in ci-cd-conclusion, but codeql, which never blocks a build
+  const conclusion = workflow.jobs['ci-cd-conclusion'].needs
+  assert(Array.isArray(conclusion))
+  assertEquals(
+    [...conclusion].sort(),
+    Object.keys(workflow.jobs).filter((name) => name !== 'ci-cd-conclusion' && name !== 'codeql').sort(),
+  )
+  assertEquals(workflow.jobs['bump-new-gitops-repo'].needs, ['deploy-to-static'])
 })
