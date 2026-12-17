@@ -10,7 +10,7 @@ Top-level layout:
 
 - `ci-cd/` — CI/CD composite actions (the main body of work). Has its own `deno.json` shared by all TS-based actions in that tree.
 - `.github/workflows/` — Two kinds of workflows live here:
-  - **Reusable** (consumed by other dsb-norge repos via `uses: …@v4`): `ci-cd-default.yml`, `ci-cd-build-deploy-maven-lib.yml`, `maven-artifacts-pruner.yml`. These orchestrate the `ci-cd/` actions.
+  - **Reusable** (consumed by other dsb-norge repos via `uses: …@v4`): `ci-cd-gitops.yml`, `ci-cd-build-deploy-maven-lib.yml`, `maven-artifacts-pruner.yml`. These orchestrate the `ci-cd/` actions.
   - **Repo-specific** (only run on *this* repo, not consumed externally): `codeql.yml` — analyzes this repo's own TypeScript and workflow YAML. Don't add caller-facing inputs to it.
 - `get-github-app-installation-token/` — Standalone TS/Deno action with its own `deno.json` and `common/`.
 - `get-repo-lists/`, `run-maven-command/` — Standalone Bash actions (older style; pair `helpers.sh` + `helpers_additional.sh` with `action.yml`).
@@ -68,8 +68,8 @@ When developing changes that need to be tried from a real consumer repo, follow 
 The reusable workflows assume:
 
 - Jobs run on the GitHub-hosted larger runner `builder-app-platform-ghr-ubuntu-large` (the `runs-on` input's default). The self-hosted `dsb-builder` pool it replaced is being decommissioned; there is no fallback to it.
-- A GitHub App (`dsb-norge-cicd-access`) is installed in the caller org; `get-github-app-installation-token` mints an installation token from `ORG_CICD_APP_ID` (or, through its `github-app-client-id` input, `ORG_CICD_APP_CLIENT_ID`) / `ORG_CICD_APP_INSTALLATION_ID` / `ORG_CICD_APP_PRIVATE_KEY`. `ci-cd-default.yml` passes the app ID, `ci-cd-gitops.yml` the client ID.
-- Permissions required on the caller workflow are listed at the top of `.github/workflows/ci-cd-default.yml` and in `ci-cd/README.md`.
+- A GitHub App (`dsb-norge-cicd-access`) is installed in the caller org; `get-github-app-installation-token` mints an installation token from the App's ID or client ID / installation ID / private key. `ci-cd-gitops.yml` passes the client ID, `ORG_CICD_APP_CLIENT_ID`, with `ORG_CICD_APP_INSTALLATION_ID` / `ORG_CICD_APP_PRIVATE_KEY`; no workflow here reads `ORG_CICD_APP_ID` any more.
+- Permissions required on the caller workflow are listed at the top of `.github/workflows/ci-cd-gitops.yml` and in `ci-cd/README.md`.
 - Build provenance + CycloneDX SBOM attestations are produced for Docker images, Maven artifacts, and npm builds (see `ci-cd/README.md` → **Artifact attestation** for verification commands and the Sigstore endpoint list the runners need outbound 443 access to).
 
 ## Conventions worth knowing before editing
