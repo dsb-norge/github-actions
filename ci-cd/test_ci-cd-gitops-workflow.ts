@@ -189,6 +189,10 @@ Deno.test('ci-cd-gitops workflow sets its own static environments default', asyn
   for (const jobName of ['build-deploy', 'codeql']) {
     const step = getStep(gitopsWorkflow, jobName, 'build-env')
     assertEquals(step.with?.['static-deploy-environments'], '${{ env.STATIC_DEPLOY_ENVIRONMENTS_DEFAULT }}')
+    // Only the old GitOps repo's deploy and PR environment read these
+    for (const input of ['app-config-repo-token', 'pr-deploy-aks-creds-tenant-id', 'pr-deploy-aks-creds-subscription-id', 'pr-deploy-aks-creds-service-principal-id']) {
+      assertEquals(step.with?.[input], undefined, `${jobName} still passes '${input}' to create-build-envs`)
+    }
   }
 
   const action = parseYaml(await Deno.readTextFile(createBuildEnvsActionPath)) as ActionDefinition
@@ -387,9 +391,10 @@ Deno.test('ci-cd-gitops takes every CI/CD App token by the client ID', async () 
   const text = await Deno.readTextFile(gitopsWorkflowPath)
   const workflow = parseYaml(text) as Workflow
   const tokenSteps = Object.values(workflow.jobs).flatMap((job) => job.steps ?? []).filter((step) => step.uses?.startsWith('dsb-norge/github-actions/get-github-app-installation-token@'))
-  // create-matrix reads the GitOps repo, build-deploy and codeql pass a token to create-build-envs, and
-  // bump-new-gitops-repo writes the GitOps repo.
-  assertEquals(tokenSteps.length, 4)
+  // create-matrix reads the GitOps repo and bump-new-gitops-repo writes it: no other job takes the App's token.
+  assertEquals(tokenSteps.length, 2)
+  assertEquals(tokenSteps.map((step) => step.id), ['gitops-auth', 'auth'])
+  assertEquals(workflow.jobs['bump-new-gitops-repo'].steps?.[0].id, 'auth')
   for (const step of tokenSteps) {
     assertEquals(step.with?.['github-app-client-id'], '${{ vars.ORG_CICD_APP_CLIENT_ID }}')
     assertEquals(step.with?.['github-app-id'], undefined)

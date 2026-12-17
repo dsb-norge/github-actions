@@ -37,9 +37,7 @@ name: "DSB Build, push and deploy (GitOps)"
 # The following variables must available in the github 'vars' context:
 #   - vars.ORG_CICD_APP_CLIENT_ID             <-- app client id from here: https://github.com/organizations/dsb-norge/settings/apps/dsb-norge-cicd-access
 #   - vars.ORG_CICD_APP_INSTALLATION_ID       <-- app installation id found in url if you "configure" the app 'dsb-norge-cicd-access' from here: https://github.com/organizations/dsb-norge/settings/installations
-#   - vars.ORG_DSBNO_AZURE_TENANT_ID          <-- Azure tenant ID for passwordless login to AKS and ACR
-#   - vars.ORG_AKS_DEV_SUBSCRIPTION_ID        <-- Azure subscription ID for the dev AKS instance
-#   - vars.ORG_AKS_DEV_ADMIN_SERVICE_PRINCIPAL_ID <-- Azure service principal (client) ID with contributor access to the dev AKS instance
+#   - vars.ORG_DSBNO_AZURE_TENANT_ID          <-- Azure tenant ID for passwordless login to ACR
 #   - vars.ORG_ACR_SUBSCRIPTION_ID            <-- Azure subscription ID where ACR resides
 #   - vars.ORG_ACR_PUSH_SERVICE_PRINCIPAL_ID  <-- Azure service principal (client) ID with push rights to ACR
 #   - vars.ORG_ACR_DELETE_SERVICE_PRINCIPAL_ID <-- Azure service principal (client) ID with delete rights to ACR, used for pruning
@@ -365,14 +363,6 @@ jobs:
         id: checkout
         uses: actions/checkout@v6
 
-      - name: "🔑 Obtain GitHub app installation access token for the CI/CD app"
-        id: auth
-        uses: dsb-norge/github-actions/get-github-app-installation-token@v4
-        with:
-          github-app-client-id: ${{ vars.ORG_CICD_APP_CLIENT_ID }}
-          github-app-installation-id: ${{ vars.ORG_CICD_APP_INSTALLATION_ID }}
-          github-app-private-key: "${{ secrets.ORG_CICD_APP_PRIVATE_KEY }}"
-
       - name: "🎰 Generate: 🔢 DSB build variables"
         id: build-env
         uses: dsb-norge/github-actions/ci-cd/create-build-envs@v4
@@ -388,10 +378,6 @@ jobs:
           acr-push-service-principal-id: ${{ vars.ORG_ACR_PUSH_SERVICE_PRINCIPAL_ID }}
           static-deploy-environments: ${{ env.STATIC_DEPLOY_ENVIRONMENTS_DEFAULT }}
           github-repo-token: ${{ secrets.GITHUB_TOKEN }}
-          app-config-repo-token: ${{ steps.auth.outputs.github-token }}
-          pr-deploy-aks-creds-tenant-id: ${{ vars.ORG_DSBNO_AZURE_TENANT_ID }}
-          pr-deploy-aks-creds-subscription-id: ${{ vars.ORG_AKS_DEV_SUBSCRIPTION_ID }}
-          pr-deploy-aks-creds-service-principal-id: ${{ vars.ORG_AKS_DEV_ADMIN_SERVICE_PRINCIPAL_ID }}
           acr-delete-service-principal-id: ${{ vars.ORG_ACR_DELETE_SERVICE_PRINCIPAL_ID }}
 
       - name: Notify Internal Status (app-build-started)
@@ -402,34 +388,6 @@ jobs:
           application-name: ${{ matrix.app-vars.application-name }}
           basic-auth-password: ${{ secrets.CLOUD_MONITOR_BASIC_AUTH_PASSWORD }}
           appvars: ${{ toJSON(matrix.app-vars) }}
-
-      - name: "🔧 Prepare Deployment Variables"
-        id: prep-deploy-vars
-        run: |
-          HAS_CHANGES='${{ matrix.app-vars['has-changes'] }}'
-          NEW_VERSION='${{ matrix.app-vars['application-version'] }}'
-          PREVIOUS_TAG='${{ matrix.app-vars['application-previous-version-tag'] }}'
-          REGISTRY='${{ matrix.app-vars['docker-image-registry'] }}'
-          REPO='${{ matrix.app-vars['docker-image-repo'] }}'
-          IMAGE_NAME='${{ matrix.app-vars['application-image-name'] }}'
-
-          IMAGE_ID_TO_DEPLOY=""
-          VERSION_TO_DEPLOY=""
-
-          if [[ "$HAS_CHANGES" == "true" ]]; then
-            echo "App has changes. Using new version: $NEW_VERSION"
-            IMAGE_ID_TO_DEPLOY="${REGISTRY}/${REPO}/${IMAGE_NAME}:${NEW_VERSION}"
-            VERSION_TO_DEPLOY="$NEW_VERSION"
-          elif [[ -n "$PREVIOUS_TAG" ]]; then
-            echo "App has no changes. Using previous tag: $PREVIOUS_TAG"
-            IMAGE_ID_TO_DEPLOY="${REGISTRY}/${REPO}/${IMAGE_NAME}:${PREVIOUS_TAG}"
-            VERSION_TO_DEPLOY="$PREVIOUS_TAG"
-          else
-            echo "App has no changes and no previous tag found. Cannot determine deployment variables."
-          fi
-
-          echo "image_id=${IMAGE_ID_TO_DEPLOY}" >> $GITHUB_OUTPUT
-          echo "version=${VERSION_TO_DEPLOY}" >> $GITHUB_OUTPUT
 
       - name: "🔄 Restore 📚 build dependencies cache"
         id: cache-restore
@@ -766,14 +724,6 @@ jobs:
       - name: "⬇ Checkout working branch"
         uses: actions/checkout@v6
 
-      - name: "🔑 Obtain GitHub app installation access token for the CI/CD app"
-        id: auth
-        uses: dsb-norge/github-actions/get-github-app-installation-token@v4
-        with:
-          github-app-client-id: ${{ vars.ORG_CICD_APP_CLIENT_ID }}
-          github-app-installation-id: ${{ vars.ORG_CICD_APP_INSTALLATION_ID }}
-          github-app-private-key: "${{ secrets.ORG_CICD_APP_PRIVATE_KEY }}"
-
       - name: "🎰 Generate: 🔢 DSB build variables"
         id: build-env
         uses: dsb-norge/github-actions/ci-cd/create-build-envs@v4
@@ -789,10 +739,6 @@ jobs:
           acr-push-service-principal-id: ${{ vars.ORG_ACR_PUSH_SERVICE_PRINCIPAL_ID }}
           static-deploy-environments: ${{ env.STATIC_DEPLOY_ENVIRONMENTS_DEFAULT }}
           github-repo-token: ${{ secrets.GITHUB_TOKEN }}
-          app-config-repo-token: ${{ steps.auth.outputs.github-token }}
-          pr-deploy-aks-creds-tenant-id: ${{ vars.ORG_DSBNO_AZURE_TENANT_ID }}
-          pr-deploy-aks-creds-subscription-id: ${{ vars.ORG_AKS_DEV_SUBSCRIPTION_ID }}
-          pr-deploy-aks-creds-service-principal-id: ${{ vars.ORG_AKS_DEV_ADMIN_SERVICE_PRINCIPAL_ID }}
           acr-delete-service-principal-id: ${{ vars.ORG_ACR_DELETE_SERVICE_PRINCIPAL_ID }}
 
       # Restore only: 'build-deploy' owns saving the cache.
