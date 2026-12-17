@@ -260,6 +260,73 @@ jobs:
   - After prod has moved: the routing and the old repo's deploy come out. The old default workflow is already retired, since no repo called it any more.
   - What is left is the new repo's way alone: build, a `tag.yaml` bump by pull request, and PR environments through `pr-environment.yml`.
 
+#### The `apps` input
+
+Specification of the applications to build and deploy: a YAML list, passed as a string, since GitHub requires workflow inputs to be strings.
+
+**Required field:**
+
+- **`application-name`** - string. It must be a name the new GitOps repo can have a directory for: lowercase letters, digits and `-`, starting and ending with a letter or digit.
+
+**Semi-optional fields:**
+
+- **`application-type`** - string. Optional when the type can be detected from a file in `application-source-path`, checked in this order:
+  - `pom.xml` → `spring-boot`
+  - `package.json` → `vue`
+  - `pyproject.toml` → `python`
+  - `deno.json` or `deno.jsonc` → `deno`
+
+  `maven-library` is never detected; it is set explicitly, for `ci-cd-build-deploy-maven-lib.yml`.
+- **`application-description`** - string. Optional when the detected source file has a description: `<project><description>` in `pom.xml`, `"description"` in `package.json`, `deno.json` or `deno.jsonc`, or `[project] description` in `pyproject.toml`.
+
+**Other optional fields** have defaults that work out of the box. For the fields and their defaults, see `inputs` of the [create-build-envs](create-build-envs/action.yml) action. The fields that shape a PR environment in dev (`pr-deploy-additional-helm-values`, `pr-deploy-app-config-branch` and `pr-deploy-comment-additional-text`) are ignored for an app whose dev lives in the new GitOps repo, as described above.
+
+The secrets and variables the caller must have available are listed at the top of [ci-cd-gitops.yml](../.github/workflows/ci-cd-gitops.yml).
+
+A repo with one spring-boot backend under `./backend` and one Vue frontend under `./frontend` would save this as `.github/workflows/ci-cd.yml`:
+
+```yaml
+name: "CI/CD"
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+    types: [opened, synchronize, reopened, closed]
+  workflow_dispatch:
+
+# One run at a time per branch or tag: the deploy of the default branch needs it.
+concurrency: ${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  ci-cd:
+    uses: dsb-norge/github-actions/.github/workflows/ci-cd-gitops.yml@v4
+    secrets: inherit
+    permissions: write-all
+    with:
+      apps: |
+        - application-name: my-backend-app
+          application-source-path: ./backend
+        - application-name: my-frontend
+          application-source-path: ./frontend
+```
+
+Most of the defaults of `create-build-envs` can be overridden per app. To build the backend above with a specific Java version:
+
+```yaml
+jobs:
+  ci-cd:
+    # ...
+    with:
+      apps: |
+        - application-name: my-backend-app
+          application-source-path: ./backend
+          java-version: '21'
+```
+
 ### Browser tests
 
 `.github/workflows/browser-tests.yml` is a reusable workflow of its own that runs a repo's own browser tests, e.g. Playwright. It is no part of the CI/CD workflows: a repo that wants it calls it from a workflow of its own, and that workflow's events decide when the tests run, on a pull request, on a schedule or by hand.
