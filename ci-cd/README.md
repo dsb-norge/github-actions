@@ -496,111 +496,105 @@ git push -f origin "refs/tags/${moveTag}"   # push the updated tag remotely
 
 ## CI/CD Workflow Diagram
 
-The following flowchart visualizes the entire CI/CD pipeline, showing all major steps and their dependencies:
+The following flowchart shows the jobs of `ci-cd-gitops.yml`, their main steps and their dependencies (`needs`). `route` is the per app and env answer of `create-matrix` to which GitOps repo each env lives in, see [ci-cd-gitops.yml](#ci-cd-gitopsyml-for-app-repos-moving-to-the-new-gitops-repo).
 
 ```mermaid
 flowchart TD
-    %% Start
     start([Start Workflow])
 
-    %% Create matrix job
-    subgraph createMatrixJob["Create Build Matrix Job (create-matrix)"]
+    subgraph createMatrixJob["create-matrix"]
         createMatrix["create-app-vars-matrix"]
-        matrixOutput(("App Vars Matrix"))
-        createMatrix --> matrixOutput
+        routeStep["Route: which GitOps repo each app's envs live in"]
+        codeqlMatrix["CodeQL build matrix"]
+        createMatrix --> routeStep --> codeqlMatrix
     end
 
-    %% Build-deploy job (matrix)
-    subgraph buildDeployJob["Build-Deploy Job (Matrix) (build-deploy)"]
+    subgraph buildDeployJob["build-deploy (matrix)"]
         getToken["get-github-app-installation-token"]
         createEnvs["create-build-envs"]
-        buildEnvsOutput(("Build Envs"))
         cacheRestore["dependencies-cache-restore"]
         appTypeCheck{App Type?}
-        mavenBuild["build-maven-project"]
+        mavenBuild["build-maven-project, upload-code-coverage, run-detekt"]
         mavenDockerBuild["build-spring-boot-image"]
         npmBuild["build-nodejs-project"]
-        npmDockerBuild["build-docker-image"]
-        cachePrune["Prune Own Artifacts From Cache"]
-        cacheSave["Save Dependencies Cache"]
+        pythonBuild["build-python-project"]
+        dockerBuild["build-docker-image"]
+        cacheSave["Prune own artifacts, save dependencies cache"]
         eventTypeCheck{Event Type?}
-        ephemeralDeploy["deploy-to-ephemeral"]
-        teardownPR["teardown-pr-environment"]
+        ephemeralDeploy["deploy-to-ephemeral (dev routed old)"]
+        builtMarker["Record: the build succeeded (dev routed new)"]
+        teardownPR["teardown-pr-environment (dev routed old)"]
+        deletePR["delete-pr-images-from-acr, delete-pr-github-caches"]
         pruneImages["prune-images-from-acr"]
-        deletePRImages["delete-pr-images-from-acr"]
-        deletePRCaches["delete-pr-github-caches"]
 
-        getToken --> createEnvs --> buildEnvsOutput --> cacheRestore --> appTypeCheck
+        getToken --> createEnvs --> cacheRestore --> appTypeCheck
         appTypeCheck -- "spring-boot" --> mavenBuild --> mavenDockerBuild
-        appTypeCheck -- "vue" --> npmBuild --> npmDockerBuild
-        mavenDockerBuild --> cachePrune --> cacheSave
-        npmDockerBuild --> eventTypeCheck
+        appTypeCheck -- "vue" --> npmBuild --> dockerBuild
+        appTypeCheck -- "python" --> pythonBuild --> dockerBuild
+        appTypeCheck -- "deno" --> dockerBuild
+        mavenDockerBuild --> cacheSave
+        dockerBuild --> cacheSave
         cacheSave --> eventTypeCheck
         eventTypeCheck -- "PR" --> ephemeralDeploy
-        eventTypeCheck -- "PR closed" --> teardownPR --> deletePRImages --> deletePRCaches
+        eventTypeCheck -- "PR" --> builtMarker
+        eventTypeCheck -- "PR closed" --> teardownPR --> deletePR
         eventTypeCheck -- "push/manual" --> pruneImages
     end
 
-    %% CodeQL job (matrix, spring-boot apps only), in parallel with build-deploy
-    subgraph codeqlJob["CodeQL Job (Matrix) (codeql)"]
-        codeqlEnvs["create-build-envs"]
-        codeqlCache["dependencies-cache-restore"]
+    subgraph codeqlJob["codeql (matrix, spring-boot apps)"]
         codeqlInit["codeql-action/init"]
         codeqlBuild["build-maven-project (build-only)"]
         codeqlAnalyze["codeql-action/analyze"]
-        codeqlEnvs --> codeqlCache --> codeqlInit --> codeqlBuild --> codeqlAnalyze
+        codeqlInit --> codeqlBuild --> codeqlAnalyze
     end
 
-    %% AND join node for jobs that require both createMatrixJob and buildDeployJob
-    andDeployStatic["<b>Waits for both jobs</b>"]
-    andPruneMaven["<b>Waits for both jobs</b>"]
-
-    %% Deploy to static job
-    subgraph deployStaticJob["Deploy to Static Job (deploy-to-static)"]
+    subgraph deployStaticJob["deploy-to-static (push/manual)"]
         collectEnvs["collect-build-envs"]
         deployCheck["deploy-multiple-to-static-is-allowed"]
-        skipFilter["Leave out apps with static-deploy-skip"]
-        getTokenStatic["get-github-app-installation-token"]
-        staticDeploy["deploy-multiple-to-static"]
+        skipFilter["Leave out apps with static-deploy-skip, split envs by route"]
+        staticDeploy["deploy-multiple-to-static (envs routed old)"]
         versionTag["Add Git Version Tag"]
-        collectEnvs --> deployCheck -- "allowed" --> skipFilter -- "apps left" --> getTokenStatic --> staticDeploy --> versionTag
-        skipFilter -- "none left" --> versionTag
+        collectEnvs --> deployCheck -- "allowed" --> skipFilter
+        skipFilter -- "envs routed old" --> staticDeploy --> versionTag
+        skipFilter -- "none routed old" --> versionTag
     end
 
-    %% PR images job (pull requests only)
-    subgraph prImagesJob["PR Images Job (pr-images)"]
+    subgraph bumpJob["bump-new-gitops-repo (matrix, envs routed new)"]
+        bump["bump: tag.yaml by pull request, auto-merge"]
+    end
+
+    subgraph prImagesJob["pr-images (PR, not closed)"]
         prCollectEnvs["collect-build-envs"]
+        prBuilt["List the apps whose build succeeded"]
         prImagesList["List the images pushed for the pull request"]
-        prCollectEnvs --> prImagesList
+        prCollectEnvs --> prBuilt --> prImagesList
     end
 
-    %% Prune Maven artifacts job
-    subgraph pruneMavenJob["Prune Maven Artifacts Job (prune-maven-artifacts)"]
+    subgraph prEnvJob["pr-environment-dev (PR, dev routed new)"]
+        prEnv["pr-environment.yml (called workflow): deploy, or tear down on close"]
+    end
+
+    subgraph pruneMavenJob["prune-maven-artifacts (push/manual, or PR closed)"]
         pruneArtifacts["prune-maven-artifacts-in-repo"]
     end
 
-    %% Final conclusion
-    conclusion([CI/CD Conclusion])
+    conclusion([ci-cd-conclusion])
 
-    %% Job dependencies (needs)
     start --> createMatrixJob
-    matrixOutput -.-> buildDeployJob
-    matrixOutput -.-> codeqlJob
-    createMatrixJob --|waits on|--> andDeployStatic
-    buildDeployJob --|waits on|--> andDeployStatic
-    andDeployStatic --> deployStaticJob
-    createMatrixJob --|waits on|--> andPruneMaven
-    buildDeployJob --|waits on|--> andPruneMaven
-    andPruneMaven --> pruneMavenJob
-    buildDeployJob -- "pull request" --> prImagesJob
-    prImagesJob --> conclusion
-    deployStaticJob --> conclusion
-    pruneMavenJob --> conclusion
+    createMatrixJob --> buildDeployJob
+    createMatrixJob -- "codeql-has-apps" --> codeqlJob
+    buildDeployJob --> deployStaticJob
+    deployStaticJob -- "bumps" --> bumpJob
+    buildDeployJob --> prImagesJob
+    prImagesJob --> prEnvJob
+    buildDeployJob --> pruneMavenJob
+    createMatrixJob --> conclusion
     buildDeployJob --> conclusion
-
-    %% Notes
-    %% - The AND nodes visually clarify that deployStaticJob and pruneMavenJob only start after both upstream jobs finish
-    %% - Arrow labels and dummy nodes are used to clarify 'waits on' semantics
+    deployStaticJob --> conclusion
+    bumpJob --> conclusion
+    prImagesJob --> conclusion
+    prEnvJob --> conclusion
+    pruneMavenJob --> conclusion
 ```
 
-This diagram now uses labeled arrows and explicit AND nodes to clarify that jobs like "deploy-to-static" and "prune-maven-artifacts" only start after both upstream jobs are complete. Box labels have also been adjusted for better visibility.
+`deploy-to-static`, `pr-images`, `pr-environment-dev` and `prune-maven-artifacts` also need `create-matrix`; those arrows are left out to keep the chart readable. `codeql` is not part of `ci-cd-conclusion`, so it never blocks a build. On a closed pull request, `pr-environment-dev` runs without `pr-images`, to tear down.
