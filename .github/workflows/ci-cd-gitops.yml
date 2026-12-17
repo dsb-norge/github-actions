@@ -189,7 +189,9 @@ jobs:
         # For each app and each of dev, test and prod: 'present' when the GitOps repo has apps/<app>/<env>/ on its
         # default branch, which is where Argo CD reads that app's env, else 'missing'; 'skip' instead of 'missing' for
         # a test that comes from this workflow's default list (dev, test), with a warning on a push or manual run.
-        # deploy-to-static bumps the envs that are present and fails the run on any other env the app deploys to.
+        # deploy-to-static bumps the envs that are present and fails the run on any other env the app deploys to. On a
+        # push or manual run of the default branch, from which deploying is always allowed, this step fails the run on
+        # them already, with the same errors, before anything is built or pushed.
         # Any answer from GitHub other than the directory or "not found" fails the run, rather than guess.
         # The fields of 'apps' that nothing reads any more are noted as ignored, in one notice, on a push to the
         # default branch alone: most callers still set some of them, and a notice on every pull request would be noise.
@@ -279,6 +281,39 @@ jobs:
               | join("; ")' <<< "${APP_VARS_MATRIX}")"
             if [[ -n "${IGNORED}" ]]; then
               echo "::notice::Ignored, static and PR environments take their config from ${GITOPS_REPOSITORY} alone: ${IGNORED}"
+            fi
+          fi
+
+          # A push or manual run of the default branch deploys, whatever 'static-deploy-from-default-branch-only' says:
+          # an env the app deploys to without its directory fails the run now, rather than after the build. The same
+          # check and words as deploy-to-static's, which stays the guard for a run from another branch.
+          if [[ ( "${EVENT_NAME}" == "push" || "${EVENT_NAME}" == "workflow_dispatch" ) && -n "${DEFAULT_BRANCH}" && "${REF}" == "refs/heads/${DEFAULT_BRANCH}" ]]; then
+            ERRORS="$(jq -r --argjson envs "${GITOPS_ENVS}" --arg repo "${GITOPS_REPOSITORY}" '
+              def defaultEnvs: env.STATIC_DEPLOY_ENVIRONMENTS_DEFAULT | split(",") | map(gsub("^\\s+|\\s+$"; ""));
+              def envNames:
+                if type == "string" then
+                  split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))
+                elif . == null then
+                  defaultEnvs
+                else
+                  [tostring]
+                end;
+              [.include[]["app-vars"] | select((."static-deploy-skip" // "" | tostring | ascii_downcase) != "true")]
+              | [.[]
+                | ."application-name" as $app
+                | (."static-deploy-environments" | envNames | if length == 0 then defaultEnvs else . end | unique)[]
+                | {app: $app, env: ., state: ($envs[$app][.] // "unknown")}]
+              | .[]
+              | (.app | gsub("[[:cntrl:]]"; " ")) as $app
+              | (.env | gsub("[[:cntrl:]]"; " ")) as $env
+              | if .state == "missing" then
+                  "::error::\($app): static environment '"'"'\($env)'"'"' has no directory apps/\($app)/\($env)/ in \($repo). Have it created there, or leave '"'"'\($env)'"'"' out of the app'"'"'s '"'"'static-deploy-environments'"'"'."
+                elif .state == "unknown" then
+                  "::error::\($app): '"'"'\($env)'"'"' in '"'"'static-deploy-environments'"'"' is not an environment of \($repo); use dev, test or prod, separated by commas."
+                else empty end' <<< "${APP_VARS_MATRIX}")"
+            if [[ -n "${ERRORS}" ]]; then
+              echo "${ERRORS}"
+              exit 1
             fi
           fi
 
@@ -856,7 +891,8 @@ jobs:
         # 'static-deploy-environments' or this workflow's default, are bumped in the GitOps repo by pull request on
         # bump/<app>/<env>, changing only tag.yaml, in the job bump-new-gitops-repo ('bumps'). Each must have its
         # directory there ('gitops-envs' from create-matrix): a missing one, or a name that is not dev, test or prod,
-        # fails the run here, before anything is bumped or tagged. A defaulted test without its directory is skipped
+        # fails the run here, before anything is bumped or tagged. On the default branch create-matrix has failed the
+        # run on them already, with the same errors; this is the guard for a run from another branch. A defaulted test without its directory is skipped
         # ('skip'), as create-matrix warned.
         if: steps.deploy-static-check.outputs.result == 'true'
         env:
