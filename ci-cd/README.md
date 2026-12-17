@@ -97,7 +97,7 @@ All npm packages, in `build-nodejs-project` and in the Playwright image build, a
 
 CodeQL runs as part of the build for `spring-boot` (java-kotlin), `vue` (javascript-typescript), `python` and `maven-library` apps, with the `code-quality` query suite on top of the security queries. Maven-based apps with Kotlin sources additionally get [detekt](https://detekt.dev/) findings uploaded to code scanning, see [detekt](#detekt).
 
-In `ci-cd-default.yml` the Java/Kotlin analysis of `spring-boot` apps runs in its own `codeql` job, in parallel with `build-deploy`, rather than tracing the regular build. That job calls `build-maven-project` with `build-only: true`, which runs `clean package -DskipTests` (keeping `maven-build-project-arguments`) and skips test reporting, artifact deploy, attestation and SBOM. The regular build and its tests thus run without the tracer, and the analysis is off the critical path. The `codeql` job is not part of `ci-cd-conclusion`, so it never blocks a build.
+In `ci-cd-gitops.yml` the Java/Kotlin analysis of `spring-boot` apps runs in its own `codeql` job, in parallel with `build-deploy`, rather than tracing the regular build. That job calls `build-maven-project` with `build-only: true`, which runs `clean package -DskipTests` (keeping `maven-build-project-arguments`) and skips test reporting, artifact deploy, attestation and SBOM. The regular build and its tests thus run without the tracer, and the analysis is off the critical path. The `codeql` job is not part of `ci-cd-conclusion`, so it never blocks a build.
 
 #### Kotlin version guard
 
@@ -154,7 +154,7 @@ The values are normalized to real booleans by `create-build-envs` and default to
 
 ### Static environments
 
-On a push to the default branch, the reusable workflows deploy every app to the environments in its `static-deploy-environments`: `ci-cd-default.yml` defaults to `dev`, while `ci-cd-gitops.yml` defaults to `dev, test`. `ci-cd-default.yml` bumps the app's image tag in `apps/<env>/<app>/values.yaml` of `app-config-repo`, and Argo CD does the rest.
+On a push to the default branch, the reusable workflows deploy every app to the environments in its `static-deploy-environments`, which `ci-cd-gitops.yml` defaults to `dev, test`. How each env is deployed depends on which GitOps repo it lives in, see [ci-cd-gitops.yml](#ci-cd-gitopsyml-for-app-repos-moving-to-the-new-gitops-repo).
 
 #### Keeping an app out of them
 
@@ -167,7 +167,7 @@ apps: |
     pr-deploy-skip: true
 ```
 
-- A missing or exactly empty `static-deploy-environments` falls back to `dev` in `ci-cd-default.yml`. In `ci-cd-gitops.yml`, a missing value or a string containing only whitespace and commas falls back to `dev, test`.
+- A missing value or a string containing only whitespace and commas in `static-deploy-environments` falls back to `dev, test`.
 - A non-empty list is used without adding the default environments, but `static-deploy-skip: true` always wins and leaves the app out of every static environment.
 - To stop PR environments too, also set `pr-deploy-skip: true`, as above. It must be the YAML boolean, and no image is built for the app on pull requests then, unless `pr-image-build` is set (below).
 
@@ -183,7 +183,7 @@ apps: |
     pr-image-build: true
 ```
 
-On a pull request that is not closed, the `pr-images` job lists what was pushed, and `ci-cd-default.yml` gives it to the caller as outputs:
+On a pull request that is not closed, the `pr-images` job lists what was pushed, and `ci-cd-gitops.yml` gives it to the caller as outputs:
 
 | Output | Value |
 | --- | --- |
@@ -195,7 +195,7 @@ An app without changes gets no new image and is left out; the caller deploys the
 ```yaml
 jobs:
   ci-cd:
-    uses: dsb-norge/github-actions/.github/workflows/ci-cd-default.yml@v4
+    uses: dsb-norge/github-actions/.github/workflows/ci-cd-gitops.yml@v4
     # ...
   pr-environment:
     needs: ci-cd
@@ -205,12 +205,11 @@ jobs:
 
 ### ci-cd-gitops.yml: for app repos moving to the new GitOps repo
 
-`.github/workflows/ci-cd-gitops.yml` is `ci-cd-default.yml` for app repos whose envs move to a new GitOps repo, `dsb-norge/azure-kubernetes-ikt-app-platform-apps-config`, laid out `apps/<app>/<env>/`. It takes the same inputs, plus `pr-environments`, which is retired, and preserves the old repo's behavior for explicit static environment lists while using `dev, test` instead of `dev` when that list is omitted or whitespace-only. `ci-cd-default.yml` is not changed by it, and its callers depend on nothing new.
+`.github/workflows/ci-cd-gitops.yml` is the CI/CD workflow for app repos whose envs move to a new GitOps repo, `dsb-norge/azure-kubernetes-ikt-app-platform-apps-config`, laid out `apps/<app>/<env>/`. It replaced the retired default workflow, which deployed through the old GitOps repo (`apps/<env>/<app>/`), and took the same inputs, plus `pr-environments`, which is retired. It preserves the old repo's behavior for explicit static environment lists while using `dev, test` instead of the old workflow's `dev` when that list is omitted or whitespace-only.
 
 ```yaml
 jobs:
   ci-cd:
-    # was: dsb-norge/github-actions/.github/workflows/ci-cd-default.yml@v4
     uses: dsb-norge/github-actions/.github/workflows/ci-cd-gitops.yml@v4
     secrets: inherit
     permissions: write-all
@@ -223,7 +222,7 @@ jobs:
   - The step logs the answer per app.
   - Any answer from GitHub other than the directory or "not found" fails the run, rather than writing to the wrong repo.
   - An app name that can't be a directory there fails the run too.
-- **Switching can happen before an env moves.** Explicit `static-deploy-environments` lists route and deploy as before. An omitted or whitespace-only list uses this workflow's `dev, test` default rather than `ci-cd-default.yml`'s `dev`, and a skipped app still goes to no static environment.
+- **Switching can happen before an env moves.** Explicit `static-deploy-environments` lists route and deploy as before. An omitted or whitespace-only list uses this workflow's `dev, test` default rather than the old workflow's `dev`, and a skipped app still goes to no static environment.
 - **Moving an env changes no app repo.** An env moves when its conversion pull request merges into the new repo, creating `apps/<app>/<env>/` for every app. From the next run on, every app repo on this workflow takes the new repo's way for that env. So every app repo that deploys to an env must be on this workflow before that env moves.
 - **Static environments.** On a push, an app with no `static-deploy-environments` (including a value empty after trimming) gets `dev, test`; a non-empty explicit list is unchanged. `static-deploy-skip: true` still wins and excludes the app from every static environment. Each app's environments in the old repo are deployed by the same commit as before. Those in the new repo are left out of that commit and bumped by pull request instead, in the job `bump-new-gitops-repo`, one matrix entry per app and env:
   - When `test` comes from this default and `apps/<app>/test/` does not exist in the new repo, a push or manual run warns, names the app, and skips test. It never sends that defaulted test to the old repo. Test will deploy once that directory exists in the new GitOps repo; set `static-deploy-environments: dev` to silence the warning.
@@ -239,7 +238,7 @@ jobs:
   - **A green run doesn't mean the env is deployed.** The job succeeds once the pull request is open and set to merge itself. It merges only when the new repo's checks pass, and it may wait on them, or stay open when auto-merge is refused (the job then warns). Argo CD deploys the version once the pull request has merged.
   - **A failure in the old repo's deploy skips every bump of that run.** The job needs `deploy-to-static`, so when that job fails, no env in the new repo is bumped by that run either.
 - **PR environments.** Each app without `pr-deploy-skip: true` gets its PR environment in dev, the way that matches where its dev lives (`route`):
-  - Dev in the old repo: as `ci-cd-default.yml` deploys it, and tears it down on close. Once the app's dev has moved, this teardown no longer runs, for the job below tears down.
+  - Dev in the old repo: as the old workflow deployed it, and tears it down on close. Once the app's dev has moved, this teardown no longer runs, for the job below tears down.
   - Dev in the new repo: through the reusable workflow `pr-environment.yml` in `dsb-infra/entra-id-terraform-ikt-app-platform-app-registrations`, at its `release` branch, the reconciler's released code, in the job `pr-environment-dev`.
     - The app's PR image is built as before.
     - Its `pr-deploy-additional-helm-values`, `pr-deploy-app-config-branch` and `pr-deploy-comment-additional-text` are ignored, since the PR environment is derived from the app's config in the new repo; the run logs which apps that applies to.
@@ -252,13 +251,13 @@ jobs:
 - **`pr-environments` is retired.** It took `test`, for PR environments in test, which has none any more. Any non-empty value fails the run with "test has no PR environments any more": leave the input out. It stays declared, so a caller still passing it gets that message rather than a run GitHub refuses when it starts.
 - **The caller** must be a private repository of the enterprise, grant `id-token: write`, `contents: read` and `pull-requests: write` (`write-all` covers them), and pass `secrets: inherit`.
   - GitHub reads every called workflow, and checks its access and permissions, when a run starts and before any job's `if`. So this holds for every caller of `ci-cd-gitops.yml`, whether or not any of its apps has a PR environment through `pr-environment.yml`.
-  - That is why `pr-environment.yml` is called from this file and not from `ci-cd-default.yml`.
+  - That is why `pr-environment.yml` was called from this file and not from the old workflow.
   - The same private repo's action `bump` is fetched only when a job uses it, with the same access.
-- **The org's CI/CD App** signs in by its client ID: every token in this workflow comes from `vars.ORG_CICD_APP_CLIENT_ID`, with `vars.ORG_CICD_APP_INSTALLATION_ID` and `secrets.ORG_CICD_APP_PRIVATE_KEY`, through `get-github-app-installation-token`'s `github-app-client-id`. `ci-cd-default.yml` keeps the app ID, `vars.ORG_CICD_APP_ID`.
-- **The Azure identities this workflow signs in as** (ACR push and delete, and dev's AKS for PR environments) must trust this workflow file, as they trust `ci-cd-default.yml`.
+- **The org's CI/CD App** signs in by its client ID: every token in this workflow comes from `vars.ORG_CICD_APP_CLIENT_ID`, with `vars.ORG_CICD_APP_INSTALLATION_ID` and `secrets.ORG_CICD_APP_PRIVATE_KEY`, through `get-github-app-installation-token`'s `github-app-client-id`.
+- **The Azure identities this workflow signs in as** (ACR push and delete, and dev's AKS for PR environments) must trust this workflow file.
 - **The end shape.**
   - After dev has moved: the old dev PR environment and dev's old-repo deploy come out of this file.
-  - After prod has moved: the routing and the old repo's deploy come out, and `ci-cd-default.yml` is retired once no repo calls it.
+  - After prod has moved: the routing and the old repo's deploy come out. The old default workflow is already retired, since no repo called it any more.
   - What is left is the new repo's way alone: build, a `tag.yaml` bump by pull request, and PR environments through `pr-environment.yml`.
 
 ### Browser tests
@@ -322,7 +321,7 @@ If your change only touches the reusable workflows themselves and not the underl
    jobs:
      ci-cd:
        # TODO revert to '@v4'
-       uses: dsb-norge/github-actions/.github/workflows/ci-cd-default.yml@my-feature-branch
+       uses: dsb-norge/github-actions/.github/workflows/ci-cd-gitops.yml@my-feature-branch
    ```
 3. Push the change in the calling repo and let CI run. Iterate by pushing new commits on your feature branch — the next CI run in the calling repo picks them up automatically.
 4. Before merging your PR here, the calling repo reverts `@my-feature-branch` back to `@v4`.
