@@ -882,6 +882,15 @@ jobs:
         with:
           dsb-build-envs-array: ${{ steps.read-build-envs.outputs.json-array }}
 
+      - name: Notify Internal Status (app-deploy-started)
+        # Before the check of the apps' directories below, so that cloud-monitor sees the deploy start before a
+        # failed check ends it ('app-deploy-finished' runs always).
+        uses: dsb-norge/github-actions/ci-cd/notify-internal-status@v4
+        with:
+          status: started
+          step-name: app-deploy-started
+          basic-auth-password: ${{ secrets.CLOUD_MONITOR_BASIC_AUTH_PASSWORD }}
+
       - name: "🧊 List the bumps, leaving out apps with 'static-deploy-skip'"
         id: static-deploy-apps
         # Only when deploying is allowed from the calling branch.
@@ -938,13 +947,6 @@ jobs:
           BUMPS="$(jq -c 'map(select(.state == "present") | {app, env, tag})' <<< "${WANTED}")"
           echo "Apps to bump by pull request in the GitOps repo: $(jq -r 'map("\(.app) in \(.env) to \(.tag)") | join(", ")' <<< "${BUMPS}")"
           echo "bumps=${BUMPS}" >> "${GITHUB_OUTPUT}"
-
-      - name: Notify Internal Status (app-deploy-started)
-        uses: dsb-norge/github-actions/ci-cd/notify-internal-status@v4
-        with:
-          status: started
-          step-name: app-deploy-started
-          basic-auth-password: ${{ secrets.CLOUD_MONITOR_BASIC_AUTH_PASSWORD }}
 
       - name: "🏷️ Tag current git commit with application version"
         id: version-tag

@@ -462,6 +462,19 @@ Deno.test('ci-cd-gitops fails a push or manual run of the default branch on a mi
   assertEquals(JSON.parse(getOutput(fine.output, 'gitops-envs'))['new-test-app'].test, 'skip')
 })
 
+Deno.test('ci-cd-gitops tells cloud-monitor the deploy started before any step of it can fail', async () => {
+  const workflow = await readWorkflow(gitopsWorkflowPath)
+  const steps = (workflow.jobs['deploy-to-static'].steps ?? []) as (WorkflowStep & { if?: string; name?: string })[]
+  const index = (predicate: (step: WorkflowStep & { if?: string; name?: string }) => boolean) => steps.findIndex(predicate)
+  const started = index((step) => step.with?.['step-name'] === 'app-deploy-started')
+  const finished = index((step) => step.with?.['step-name'] === 'app-deploy-finished')
+  assert(started >= 0 && finished >= 0)
+  assert(started < index((step) => step.id === 'static-deploy-apps'), "'app-deploy-started' comes before the check of the directories")
+  assert(started < index((step) => step.id === 'version-tag'))
+  assertEquals(steps[finished].if, 'always()')
+  assertEquals(finished, steps.length - 1)
+})
+
 Deno.test('ci-cd-gitops takes every CI/CD App token by the client ID', async () => {
   const text = await Deno.readTextFile(gitopsWorkflowPath)
   const workflow = parseYaml(text) as Workflow
