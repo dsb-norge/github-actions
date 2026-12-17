@@ -427,7 +427,7 @@ Deno.test('ci-cd-gitops lists the apps whose PR environments run in dev, and the
     `api repos/${GITOPS_REPOSITORY}/git/ref/heads/feature%2Fa%231%25 --jq .ref`,
   ])
   assertStringIncludes(result.stdout, 'PR environments in dev, through pr-environment.yml: dev-app, helm-app')
-  assertStringIncludes(result.stdout, "'pr-deploy-additional-helm-values' of helm-app")
+  assertStringIncludes(result.stdout, `::notice::Ignored, static and PR environments take their config from ${GITOPS_REPOSITORY} alone: 'pr-deploy-additional-helm-values' of helm-app`)
   assertStringIncludes(result.stdout, "read their config from the branch 'feature/a#1%'")
 })
 
@@ -515,26 +515,32 @@ Deno.test("ci-cd-gitops reads a fork's PR environments' config from the default 
   }
 })
 
-Deno.test("ci-cd-gitops logs an app's config branch and comment text as ignored by its PR environment in dev", async () => {
-  const result = await runStep(
-    await gitopsEnvsStepRun(),
-    {
-      PR_ENVIRONMENTS: '',
-      ...prEvent(),
-      HEAD_REF: 'feature/x',
-      GITOPS_REPOSITORY,
-      APP_VARS_MATRIX: JSON.stringify({
-        include: [
-          { 'app-vars': { 'application-name': 'branch-app', 'pr-deploy-app-config-branch': 'my-config' } },
-          { 'app-vars': { 'application-name': 'comment-app', 'pr-deploy-comment-additional-text': 'Hello' } },
-          { 'app-vars': { 'application-name': 'plain-app' } },
-        ],
-      }),
-    },
-  )
-  assertStringIncludes(result.stdout, "'pr-deploy-app-config-branch' of branch-app\n")
-  assertStringIncludes(result.stdout, "'pr-deploy-comment-additional-text' of comment-app\n")
-  assert(!result.stdout.includes('pr-deploy-additional-helm-values'))
+Deno.test("ci-cd-gitops notes the apps' fields that nothing reads any more as ignored, on every event", async () => {
+  const matrix = JSON.stringify({
+    include: [
+      { 'app-vars': { 'application-name': 'branch-app', 'pr-deploy-app-config-branch': 'my-config' } },
+      { 'app-vars': { 'application-name': 'comment-app', 'pr-deploy-comment-additional-text': 'Hello', 'pr-deploy-skip': true } },
+      { 'app-vars': { 'application-name': 'repo-app', 'app-config-repo': 'dsb-norge/some-config', 'pr-deploy-k8s-namespace': 'ns' } },
+      { 'app-vars': { 'application-name': 'helm-app', 'pr-deploy-additional-helm-values': 'a: b', 'pr-deploy-aks-cluster-name': 'aks' } },
+      { 'app-vars': { 'application-name': 'plain-app' } },
+    ],
+  })
+  for (const event of [prEvent(), PUSH_EVENT]) {
+    const result = await runStep(
+      await gitopsEnvsStepRun(),
+      { PR_ENVIRONMENTS: '', ...event, HEAD_REF: 'feature/x', GITOPS_REPOSITORY, APP_VARS_MATRIX: matrix },
+    )
+    const notices = result.stdout.split('\n').filter((line) => line.startsWith('::notice::'))
+    const prefix = `::notice::Ignored, static and PR environments take their config from ${GITOPS_REPOSITORY} alone: `
+    assertEquals(notices, [
+      `${prefix}'app-config-repo' of repo-app`,
+      `${prefix}'pr-deploy-additional-helm-values' of helm-app`,
+      `${prefix}'pr-deploy-aks-cluster-name' of helm-app`,
+      `${prefix}'pr-deploy-app-config-branch' of branch-app`,
+      `${prefix}'pr-deploy-comment-additional-text' of comment-app`,
+      `${prefix}'pr-deploy-k8s-namespace' of repo-app`,
+    ])
+  }
 })
 
 Deno.test('ci-cd-gitops lists no PR environment in dev for an app without apps/<app>/dev/, and warns', async () => {
