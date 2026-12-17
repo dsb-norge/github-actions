@@ -164,14 +164,17 @@ function getOutput(output: string, name: string): string {
   return line.slice(prefix.length)
 }
 
-// The gitops-envs step's env from the event, as the workflow sets it: a push, and a pull request opened from a branch of
-// the calling repo, given an action.
-const PUSH_EVENT = { EVENT_NAME: 'push', EVENT_ACTION: '', HEAD_REPOSITORY: '', REPOSITORY: 'dsb-norge/some-app' }
+// The gitops-envs step's env from the event, as the workflow sets it: a push to another branch than the default
+// branch, a push to the default branch, and a pull request opened from a branch of the calling repo, given an action.
+const PUSH_EVENT = { EVENT_NAME: 'push', EVENT_ACTION: '', HEAD_REPOSITORY: '', REPOSITORY: 'dsb-norge/some-app', REF: 'refs/heads/feature/x', DEFAULT_BRANCH: 'main' }
+const MAIN_PUSH_EVENT = { ...PUSH_EVENT, REF: 'refs/heads/main' }
 const prEvent = (action = 'synchronize') => ({
   EVENT_NAME: 'pull_request',
   EVENT_ACTION: action,
   HEAD_REPOSITORY: 'dsb-norge/some-app',
   REPOSITORY: 'dsb-norge/some-app',
+  REF: 'refs/pull/7/merge',
+  DEFAULT_BRANCH: 'main',
 })
 
 const GITOPS_REPOSITORY = 'dsb-norge/azure-kubernetes-ikt-app-platform-apps-config'
@@ -427,7 +430,6 @@ Deno.test('ci-cd-gitops lists the apps whose PR environments run in dev, and the
     `api repos/${GITOPS_REPOSITORY}/git/ref/heads/feature%2Fa%231%25 --jq .ref`,
   ])
   assertStringIncludes(result.stdout, 'PR environments in dev, through pr-environment.yml: dev-app, helm-app')
-  assertStringIncludes(result.stdout, `::notice::Ignored, static and PR environments take their config from ${GITOPS_REPOSITORY} alone: 'pr-deploy-additional-helm-values' of helm-app`)
   assertStringIncludes(result.stdout, "read their config from the branch 'feature/a#1%'")
 })
 
@@ -515,31 +517,48 @@ Deno.test("ci-cd-gitops reads a fork's PR environments' config from the default 
   }
 })
 
-Deno.test("ci-cd-gitops notes the apps' fields that nothing reads any more as ignored, on every event", async () => {
+Deno.test("ci-cd-gitops notes the apps' fields that nothing reads any more in one notice, on a push to the default branch alone", async () => {
   const matrix = JSON.stringify({
     include: [
       { 'app-vars': { 'application-name': 'branch-app', 'pr-deploy-app-config-branch': 'my-config' } },
       { 'app-vars': { 'application-name': 'comment-app', 'pr-deploy-comment-additional-text': 'Hello', 'pr-deploy-skip': true } },
       { 'app-vars': { 'application-name': 'repo-app', 'app-config-repo': 'dsb-norge/some-config', 'pr-deploy-k8s-namespace': 'ns' } },
       { 'app-vars': { 'application-name': 'helm-app', 'pr-deploy-additional-helm-values': 'a: b', 'pr-deploy-aks-cluster-name': 'aks' } },
+      { 'app-vars': { 'application-name': 'more-helm-app', 'pr-deploy-additional-helm-values': 'c: d' } },
       { 'app-vars': { 'application-name': 'plain-app' } },
     ],
   })
-  for (const event of [prEvent(), PUSH_EVENT]) {
-    const result = await runStep(
+  const result = await runStep(
+    await gitopsEnvsStepRun(),
+    { PR_ENVIRONMENTS: '', ...MAIN_PUSH_EVENT, HEAD_REF: '', GITOPS_REPOSITORY, APP_VARS_MATRIX: matrix },
+  )
+  const notices = result.stdout.split('\n').filter((line) => line.startsWith('::notice::'))
+  assertEquals(notices, [
+    `::notice::Ignored, static and PR environments take their config from ${GITOPS_REPOSITORY} alone: ` + [
+      "'app-config-repo' of repo-app",
+      "'pr-deploy-additional-helm-values' of helm-app, more-helm-app",
+      "'pr-deploy-aks-cluster-name' of helm-app",
+      "'pr-deploy-app-config-branch' of branch-app",
+      "'pr-deploy-comment-additional-text' of comment-app",
+      "'pr-deploy-k8s-namespace' of repo-app",
+    ].join('; '),
+  ])
+
+  // No notice on a pull request, on close, on a manual run, or on a push to another branch
+  for (
+    const event of [
+      prEvent(),
+      prEvent('closed'),
+      { ...MAIN_PUSH_EVENT, EVENT_NAME: 'workflow_dispatch' },
+      PUSH_EVENT,
+      { ...PUSH_EVENT, REF: 'refs/heads/', DEFAULT_BRANCH: '' },
+    ]
+  ) {
+    const quiet = await runStep(
       await gitopsEnvsStepRun(),
       { PR_ENVIRONMENTS: '', ...event, HEAD_REF: 'feature/x', GITOPS_REPOSITORY, APP_VARS_MATRIX: matrix },
     )
-    const notices = result.stdout.split('\n').filter((line) => line.startsWith('::notice::'))
-    const prefix = `::notice::Ignored, static and PR environments take their config from ${GITOPS_REPOSITORY} alone: `
-    assertEquals(notices, [
-      `${prefix}'app-config-repo' of repo-app`,
-      `${prefix}'pr-deploy-additional-helm-values' of helm-app`,
-      `${prefix}'pr-deploy-aks-cluster-name' of helm-app`,
-      `${prefix}'pr-deploy-app-config-branch' of branch-app`,
-      `${prefix}'pr-deploy-comment-additional-text' of comment-app`,
-      `${prefix}'pr-deploy-k8s-namespace' of repo-app`,
-    ])
+    assert(!quiet.stdout.includes('::notice::'), `No notice for ${JSON.stringify(event)}`)
   }
 })
 
