@@ -191,7 +191,8 @@ jobs:
         # a test that comes from this workflow's default list (dev, test), with a warning on a push or manual run.
         # deploy-to-static bumps the envs that are present and fails the run on any other env the app deploys to.
         # Any answer from GitHub other than the directory or "not found" fails the run, rather than guess.
-        # A field of 'apps' that nothing reads any more is noted as ignored.
+        # The fields of 'apps' that nothing reads any more are noted as ignored, in one notice, on a push to the
+        # default branch alone: most callers still set some of them, and a notice on every pull request would be noise.
         # 'pr-environment-dev-apps': on a pull request, the apps with apps/<app>/dev/ and without 'pr-deploy-skip:
         # true', for the job pr-environment-dev. Always set, '[]' for none. An app without 'pr-deploy-skip: true' whose
         # dev is missing gets no PR environment, with a warning.
@@ -206,6 +207,8 @@ jobs:
           HEAD_REF: ${{ github.head_ref }}
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
           REPOSITORY: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           APP_VARS_MATRIX: ${{ steps.create-matrix.outputs.app-vars }}
           GITOPS_REPOSITORY: dsb-norge/azure-kubernetes-ikt-app-platform-apps-config
           GH_TOKEN: ${{ steps.gitops-auth.outputs.github-token }}
@@ -259,16 +262,25 @@ jobs:
           echo "gitops-envs=${GITOPS_ENVS}" >> "${GITHUB_OUTPUT}"
 
           # Fields of 'apps' that nothing reads any more: they shaped deploys through another config repo, and PR
-          # environments this workflow deployed itself. They stay accepted, so that no caller breaks, and are noted.
-          for KEY in app-config-repo pr-deploy-additional-helm-values pr-deploy-aks-cluster-name pr-deploy-aks-creds-service-principal-id \
-            pr-deploy-aks-creds-subscription-id pr-deploy-aks-creds-tenant-id pr-deploy-aks-resource-group pr-deploy-app-config-branch \
-            pr-deploy-argo-applications-url pr-deploy-comment-additional-text pr-deploy-comment-prefix pr-deploy-k8s-application-name \
-            pr-deploy-k8s-namespace; do
-            IGNORED="$(jq -r --arg key "${KEY}" '[.include[]["app-vars"] | select(.[$key] != null) | ."application-name"] | join(", ")' <<< "${APP_VARS_MATRIX}")"
+          # environments this workflow deployed itself. They stay accepted, so that no caller breaks, and are noted in
+          # one notice, on a push to the default branch alone.
+          if [[ "${EVENT_NAME}" == "push" && -n "${DEFAULT_BRANCH}" && "${REF}" == "refs/heads/${DEFAULT_BRANCH}" ]]; then
+            IGNORED="$(jq -r '
+              ["app-config-repo", "pr-deploy-additional-helm-values", "pr-deploy-aks-cluster-name",
+                "pr-deploy-aks-creds-service-principal-id", "pr-deploy-aks-creds-subscription-id", "pr-deploy-aks-creds-tenant-id",
+                "pr-deploy-aks-resource-group", "pr-deploy-app-config-branch", "pr-deploy-argo-applications-url",
+                "pr-deploy-comment-additional-text", "pr-deploy-comment-prefix", "pr-deploy-k8s-application-name",
+                "pr-deploy-k8s-namespace"] as $keys
+              | [.include[]["app-vars"]] as $apps
+              | [$keys[] as $key
+                | [$apps[] | select(.[$key] != null) | ."application-name"]
+                | select(length > 0)
+                | "'"'"'\($key)'"'"' of \(join(", "))"]
+              | join("; ")' <<< "${APP_VARS_MATRIX}")"
             if [[ -n "${IGNORED}" ]]; then
-              echo "::notice::Ignored, static and PR environments take their config from ${GITOPS_REPOSITORY} alone: '${KEY}' of ${IGNORED}"
+              echo "::notice::Ignored, static and PR environments take their config from ${GITOPS_REPOSITORY} alone: ${IGNORED}"
             fi
-          done
+          fi
 
           PR_APPS='[]'
           CONFIG_REF=''
