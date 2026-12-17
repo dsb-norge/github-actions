@@ -222,7 +222,10 @@ jobs:
   - Any answer from GitHub other than the directory or "not found" fails the run.
   - An app name that can't be a directory there fails the run too.
 - **Static environments.** On a push or a manual run, an app with no `static-deploy-environments` (including a value empty after trimming) gets `dev, test`; a non-empty explicit list is used as written. `static-deploy-skip: true` wins and excludes the app from every static environment. Each env is bumped by pull request in the GitOps repo, in the job `bump-new-gitops-repo`, one matrix entry per app and env.
-  - **A missing directory fails the run.** When an env the app deploys to has no `apps/<app>/<env>/` in the GitOps repo, `deploy-to-static` fails before anything is bumped or the commit tagged, with an error per app and env: `<app>: static environment '<env>' has no directory apps/<app>/<env>/ in dsb-norge/azure-kubernetes-ikt-app-platform-apps-config. Have it created there, or leave '<env>' out of the app's 'static-deploy-environments'.` This holds for every env of an explicit list, and for `dev` of the default list. A name that is not `dev`, `test` or `prod` (such as `Dev`, or `dev test` without a comma) fails the same way. The check runs only when deploying is allowed from the calling branch, so a run that deploys nothing never fails on it.
+  - **A missing directory fails the run.** When an env the app deploys to has no `apps/<app>/<env>/` in the GitOps repo, the run fails with an error per app and env: `<app>: static environment '<env>' has no directory apps/<app>/<env>/ in dsb-norge/azure-kubernetes-ikt-app-platform-apps-config. Have it created there, or leave '<env>' out of the app's 'static-deploy-environments'.` This holds for every env of an explicit list, and for `dev` of the default list. A name that is not `dev`, `test` or `prod` (such as `Dev`, or `dev test` without a comma) fails the same way. The check runs only when deploying is allowed from the calling branch, so a run that deploys nothing never fails on it.
+    - On a push or manual run of the default branch, it fails `create-matrix`, before anything is built or pushed.
+    - On a run from another branch that may deploy (`static-deploy-from-default-branch-only: false`), it fails `deploy-to-static`, after the build but before anything is bumped or the commit tagged. That check also guards the default branch, with the same errors.
+    - Pull requests are not checked; they deploy to no static environment.
   - **The one exception: a defaulted `test`.** When `test` comes from the default list and `apps/<app>/test/` does not exist, a push or manual run warns, names the app, and skips test. Test will deploy once that directory exists; set `static-deploy-environments: dev` to silence the warning.
   - The branch `bump/<app>/<env>` is reset to the GitOps repo's `main`, with one commit that changes only `apps/<app>/<env>/tag.yaml`, the tag on the line marked `# replaced-by-auto-bumper` set to the build's version. It is force-pushed, a pull request is opened if none is open, and auto-merge (rebase) is enabled, so it merges itself once the repo's checks pass. A newer build's bump replaces an older one's on the same branch.
   - When the GitOps repo's `main` holds that version already, nothing is pushed and no pull request is opened. A bump pull request already open for that app and env is left as it is: a build never closes one.
@@ -245,9 +248,9 @@ jobs:
   - A repo with no app in a PR environment in dev uploads no marker and reads none, and `pr-images` runs only when every build succeeded, as before.
   - Pull requests opened by `dependabot[bot]` or `renovate[bot]` get none, whoever pushes to or closes them. The job's result counts in `ci-cd-conclusion`.
   - On close, the job tears down only the apps it lists then. An app that left the list while the pull request was open, by gaining `pr-deploy-skip: true` or leaving `apps`, keeps its PR environment until the GitOps repo's nightly sweep, which removes the PR environments of closed pull requests by what each one records.
-- **Fields of `apps` that nothing reads any more** are accepted, so no caller breaks, and each run writes a notice naming the field and the apps that set it: `app-config-repo`, `pr-deploy-additional-helm-values`, `pr-deploy-aks-cluster-name`, `pr-deploy-aks-resource-group`, `pr-deploy-aks-creds-tenant-id`, `pr-deploy-aks-creds-subscription-id`, `pr-deploy-aks-creds-service-principal-id`, `pr-deploy-app-config-branch`, `pr-deploy-argo-applications-url`, `pr-deploy-comment-additional-text`, `pr-deploy-comment-prefix`, `pr-deploy-k8s-application-name` and `pr-deploy-k8s-namespace`. They configured deploys through another config repo and PR environments this workflow deployed itself.
+- **Fields of `apps` that nothing reads any more** are accepted, so no caller breaks. A push to the default branch writes one notice that names each such field with the apps that set it; pull requests, manual runs and other branches get none, since most callers still set some of them. The fields: `app-config-repo`, `pr-deploy-additional-helm-values`, `pr-deploy-aks-cluster-name`, `pr-deploy-aks-resource-group`, `pr-deploy-aks-creds-tenant-id`, `pr-deploy-aks-creds-subscription-id`, `pr-deploy-aks-creds-service-principal-id`, `pr-deploy-app-config-branch`, `pr-deploy-argo-applications-url`, `pr-deploy-comment-additional-text`, `pr-deploy-comment-prefix`, `pr-deploy-k8s-application-name` and `pr-deploy-k8s-namespace`. They configured deploys through another config repo and PR environments this workflow deployed itself.
 - **`pr-environments` is retired.** It took `test`, for PR environments in test, which has none any more. Any non-empty value fails the run with "test has no PR environments any more": leave the input out. It stays declared, so a caller still passing it gets that message rather than a run GitHub refuses when it starts.
-- **The workflow's inputs and outputs only grow.** Callers pin `@v4`, and GitHub checks a called workflow's inputs when every run starts, so an input is never removed or renamed: one that falls out of use stays declared, and the run says so when a caller sets it.
+- **The workflow's inputs and outputs only grow.** Callers pin `@v4`, and GitHub checks a called workflow's inputs when every run starts, so an input is never removed or renamed: one that falls out of use stays declared, documented as ignored or retired. The same holds for the fields of `apps`: those nothing reads any more stay accepted, and a push to the default branch notes them, as above.
 - **The caller** must be a private repository of the enterprise, grant `id-token: write`, `contents: read` and `pull-requests: write` (`write-all` covers them), and pass `secrets: inherit`.
   - GitHub reads every called workflow, and checks its access and permissions, when a run starts and before any job's `if`. So this holds for every caller of `ci-cd-gitops.yml`, whether or not any of its apps has a PR environment through `pr-environment.yml`.
   - The same private repo's action `bump` is fetched only when a job uses it, with the same access.
@@ -500,7 +503,9 @@ flowchart TD
         createMatrix["create-app-vars-matrix"]
         gitopsEnvs["Check: each app's directories in the GitOps repo"]
         codeqlMatrix["CodeQL build matrix"]
+        missingEarly(["Fail: an env without its directory (push or manual run of the default branch)"])
         createMatrix --> gitopsEnvs --> codeqlMatrix
+        gitopsEnvs -- "a directory missing" --> missingEarly
     end
 
     subgraph buildDeployJob["build-deploy (matrix)"]
@@ -542,7 +547,7 @@ flowchart TD
         collectEnvs["collect-build-envs"]
         deployCheck["deploy-multiple-to-static-is-allowed"]
         skipFilter["List the bumps, leaving out apps with static-deploy-skip"]
-        missingDir(["Fail: an env without its directory in the GitOps repo"])
+        missingDir(["Fail: an env without its directory (guard, for other branches)"])
         versionTag["Add Git Version Tag"]
         collectEnvs --> deployCheck -- "allowed" --> skipFilter
         skipFilter -- "every directory present" --> versionTag
