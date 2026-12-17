@@ -1,7 +1,8 @@
 name: "CodeQL"
 
 # Analyzes this repository (TypeScript/Deno sources and reusable workflows).
-# Caller repos use ci-cd-gitops.yml for their own CodeQL coverage — this
+# Caller repos get their own CodeQL coverage from ci-cd-gitops.yml or
+# ci-cd-build-deploy-maven-lib.yml — this
 # workflow is only for the github-actions repo itself.
 
 on:
