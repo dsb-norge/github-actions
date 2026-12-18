@@ -13,7 +13,9 @@ inputs:
     description: "The 'github' context as JSON, passed from the calling workflow with '{{ toJSON(github) }}'"
     required: true
   secrets-json:
-    description: "The 'secrets' context as JSON, passed from the calling workflow with '{{ toJSON(secrets) }}'"
+    description: |
+      Secrets as a JSON object of name to value, for 'from-secrets' in 'maven-extra-envs-from-github-yml'.
+      Pass only the secrets that names, not '{{ toJSON(secrets) }}': every secret passed is readable by the build's code.
     required: true
   vars-json:
     description: "The 'vars' context as JSON, passed from the calling workflow with '{{ toJSON(vars) }}'"
@@ -96,6 +98,7 @@ inputs:
     description: |
       A YAML map (as string) with extra environment variables to define in same scope as maven, prior to invoking maven.
       The value of the environment variables are retrieved from one of the three github contexts: secrets, vars or github.
+      'from-secrets' reads only the secrets passed in 'secrets-json': the reusable workflows pass 'ORG_GITHUB_PACKAGES_READER_PAT' alone.
 
       Example, create environment variable 'MY_VAR' with value from
       the variable 'MY_ORG_VARIABLE' (retrieved from the github context 'vars'):
