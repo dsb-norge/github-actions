@@ -125,8 +125,7 @@ jobs:
       # The org's packages, as the first repository of create-build-envs' 'maven-user-settings-repositories-yml'.
       - name: "☕ Configure Maven settings"
         if: inputs.java-version != ''
-        # TODO revert to @v4
-        uses: dsb-norge/github-actions/ci-cd/configure-maven-settings@limit-build-job-secrets
+        uses: dsb-norge/github-actions/ci-cd/configure-maven-settings@v4
         with:
           user-settings-repositories-yml: |
             repositories:
