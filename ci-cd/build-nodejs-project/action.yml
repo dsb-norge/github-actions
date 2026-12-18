@@ -57,6 +57,8 @@ runs:
     - uses: actions/setup-node@v6
       with:
         node-version: ${{ fromJSON(inputs.dsb-build-envs).nodejs-version }}
+        # Without it a version range resolves to the runner image's cached Node, which can lag behind security releases.
+        check-latest: true
         # setup-node caches ~/.npm on its own when package.json declares npm in packageManager.
         # A restored cache serves tarballs without asking the firewall, so it stays off.
         package-manager-cache: false

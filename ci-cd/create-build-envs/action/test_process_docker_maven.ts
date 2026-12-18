@@ -1,5 +1,5 @@
 import { assertEquals } from 'common/test_deps.ts'
-import { mockCore, mockOutputs, resetMockCore } from 'common/utils/mock-core.ts'
+import { mockCore, mockOutputs, mockWarningLogs, resetMockCore } from 'common/utils/mock-core.ts'
 import { setCore, setGithub } from 'common/deps.ts'
 import { run } from './4_process_docker_maven.ts'
 import { ContextFileReader } from 'common/utils/helpers.ts'
@@ -149,4 +149,34 @@ from-variables:
       'Source key maven-extra-envs-from-github-yml was not removed',
     )
   }
+})
+
+Deno.test('process_docker_maven - Maven extra envs skip an empty secret with a warning', async () => {
+  resetMockCore()
+  setEnvVars({
+    'GITHUB_EVENT_NAME': 'push',
+    'GITHUB_REPOSITORY': 'testowner/testrepo',
+  })
+  setGithub({
+    context: {
+      repo: { owner: 'testowner', repo: 'testrepo' },
+      eventName: 'push',
+    },
+  } as any)
+
+  ContextFileReader.getContextFilePath = (envVarName: string) => envVarName
+  ContextFileReader.readFile = async <T>(filePath: string): Promise<T | null> => {
+    if (filePath === 'SECRETS_CONTEXT_FILE') return { secret_key: '' } as unknown as T
+    return {} as T
+  }
+
+  mockCore.getInput = (name: string) => {
+    if (name === 'APPVARS') return JSON.stringify({ 'maven-extra-envs-from-github-yml': 'from-secrets:\n  ENV_VAR_FROM_SECRETS: secret_key\n' })
+    return ''
+  }
+
+  await run()
+  const mavenEnvs = JSON.parse(mockOutputs['APPVARS'])['maven-extra-envs-from-github'] ?? {}
+  assertEquals('ENV_VAR_FROM_SECRETS' in mavenEnvs, false)
+  assertEquals(mockWarningLogs.some((log) => log.includes("Secret 'secret_key' not found")), true)
 })

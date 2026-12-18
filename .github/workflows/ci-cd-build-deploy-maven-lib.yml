@@ -126,7 +126,10 @@ jobs:
         with:
           app-vars: ${{ toJSON(matrix.app-vars) }}
           github-json: ${{ toJSON(github) }}
-          secrets-json: ${{ toJSON(secrets) }}
+          # Only the secrets 'maven-extra-envs-from-github-yml' reads by default: the whole 'secrets' context would put
+          # every inherited org secret, the GitHub App's private key included, within reach of the build's npm and Maven code.
+          # No toJSON() around the secret: CodeQL reads any toJSON(secrets...) as passing them all. A PAT needs no JSON escaping.
+          secrets-json: '{"ORG_GITHUB_PACKAGES_READER_PAT": "${{ secrets.ORG_GITHUB_PACKAGES_READER_PAT }}"}'
           vars-json: ${{ toJSON(vars) }}
           sonarqube-token: ${{ secrets.ORG_SONAR_TOKEN }}
           jasypt-password: ${{ secrets.ORG_JASYPT_LOCAL_ENCRYPTOR_PASSWORD }}

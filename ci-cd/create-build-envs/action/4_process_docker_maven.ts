@@ -130,7 +130,8 @@ export async function run() {
           core.info("Populating from 'secrets' context...")
           for (const [envVar, secretKey] of Object.entries(envsSpec['from-secrets'])) {
             const value = secretsContext[secretKey]
-            if (value !== undefined && value !== null) {
+            // GitHub has no empty secrets: the workflows pass '' for a secret the caller lacks.
+            if (value) {
               populatedMavenEnvs[envVar] = value
               core.info(`  Set env '${envVar}' from secrets.${secretKey}`)
             } else {
